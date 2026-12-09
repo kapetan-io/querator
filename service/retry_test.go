@@ -930,12 +930,6 @@ func testRetry(t *testing.T, setup NewStorageFunc, tearDown func()) {
 		})
 	})
 
-	testExpiredDeadlineRetry(t, setup, tearDown)
-}
-
-func testExpiredDeadlineRetry(t *testing.T, setup NewStorageFunc, tearDown func()) {
-	t.Helper()
-
 	t.Run("ExpiredDeadlineRetryExpiresBeforeNextLease", func(t *testing.T) {
 		for _, tc := range []struct {
 			Name      string

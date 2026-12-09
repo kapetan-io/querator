@@ -70,7 +70,7 @@ func (m *MemoryPartition) Lease(_ context.Context, batch types.LeaseBatch, opts 
 	var count int
 
 	for i, item := range m.mem {
-		if item.IsLeased || !item.EnqueueAt.IsZero() {
+		if item.IsLeased || !item.EnqueueAt.IsZero() || item.IsExpired(opts.Now) {
 			continue
 		}
 
@@ -420,8 +420,9 @@ func (m *MemoryPartition) ScanForActions(_ context.Context, scan *types.LifeCycl
 				continue
 			}
 			scan.SeeLeaseDeadline(item.LeaseDeadline)
+			continue
 		}
-		if !item.ExpireDeadline.After(now) {
+		if item.IsExpired(now) {
 			scan.Add(types.Action{
 				Action:       types.ActionItemExpired,
 				PartitionNum: m.info.PartitionNum,

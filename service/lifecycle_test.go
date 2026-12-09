@@ -256,6 +256,103 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 		}, 5*clock.Second, 20*clock.Millisecond)
 	})
 
+	t.Run("ExpireDeadlineDoesNotInvalidateActiveLease", func(t *testing.T) {
+		for _, tc := range []struct {
+			Name     string
+			WithDLQ  bool
+			Complete bool
+		}{
+			{Name: "CompletedWhileExpiredLeaseIsActive", Complete: true},
+			{Name: "ExpiresAfterLeaseWithoutDLQ"},
+			{Name: "ExpiresAfterLeaseWithDLQ", WithDLQ: true},
+		} {
+			t.Run(tc.Name, func(t *testing.T) {
+				now := clock.NewProvider()
+				now.Freeze(clock.Now())
+				defer now.UnFreeze()
+
+				d := newDaemon(t, 60*clock.Second, svc.Config{StorageConfig: setup(), Clock: now})
+				defer func() {
+					d.Shutdown(t)
+					tearDown()
+				}()
+				c, ctx := d.MustClient(), d.Context()
+
+				var dlqName string
+				if tc.WithDLQ {
+					dlqName = random.String("dlq-", 10)
+					createOnePartitionQueue(t, ctx, c, dlqName)
+				}
+
+				queueName := random.String("queue-", 10)
+				createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+					QueueName:           queueName,
+					LeaseTimeout:        "5m0s",
+					ExpireTimeout:       "10m0s",
+					RequestedPartitions: 1,
+					DeadQueue:           dlqName,
+				})
+
+				// The item is produced at 0m and expires at 10m. It is leased at 8m, so the
+				// lease (until 13m) outlives the expire deadline.
+				produceInOrder(t, ctx, c, queueName, 1)
+				now.Advance(8 * clock.Minute)
+				var lease pb.QueueLeaseResponse
+				require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+					ClientId:       random.String("client-", 10),
+					RequestTimeout: "3s",
+					QueueName:      queueName,
+					BatchSize:      1,
+				}, &lease))
+				require.Len(t, lease.Items, 1)
+
+				// The expire deadline passes while the consumer still holds a valid lease.
+				now.Advance(3 * clock.Minute)
+				waitForLifecycleRun(t, ctx, c, queueName)
+
+				var source pb.StorageItemsListResponse
+				require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &source, nil))
+				item := findInStorageList("item-00000", &source)
+				require.NotNil(t, item)
+				assert.True(t, item.IsLeased)
+				assert.True(t, item.ExpireDeadline.AsTime().Before(now.Now()))
+				assert.True(t, item.LeaseDeadline.AsTime().After(now.Now()))
+
+				if tc.Complete {
+					// The consumer still owns the item, so it can complete it.
+					require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+						QueueName:      queueName,
+						Partition:      lease.Partition,
+						RequestTimeout: "5s",
+						Ids:            []string{lease.Items[0].Id},
+					}))
+					require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &source, nil))
+					assert.Nil(t, findInStorageList("item-00000", &source))
+					return
+				}
+
+				// The lifecycle expires the item only after the lease itself expires.
+				now.Advance(4 * clock.Minute)
+				require.Eventually(t, func() bool {
+					if err := c.StorageItemsList(ctx, queueName, 0, &source, nil); err != nil {
+						return false
+					}
+					if findInStorageList("item-00000", &source) != nil {
+						return false
+					}
+					if !tc.WithDLQ {
+						return true
+					}
+					var dlq pb.StorageItemsListResponse
+					if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+						return false
+					}
+					return findInStorageList("item-00000", &dlq) != nil
+				}, 10*clock.Second, 20*clock.Millisecond)
+			})
+		}
+	})
+
 	t.Run("ScheduledWriteFailingPartwayRemovesExpiredItem", func(t *testing.T) {
 		now := clock.NewProvider()
 		now.Freeze(clock.Now())

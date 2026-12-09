@@ -35,6 +35,10 @@ type Item struct {
 	Payload        []byte
 }
 
+func (i *Item) IsExpired(now clock.Time) bool {
+	return !i.ExpireDeadline.IsZero() && !i.ExpireDeadline.After(now)
+}
+
 func (i *Item) Compare(r *Item) bool {
 	if !bytes.Equal(i.ID, r.ID) {
 		return false
@@ -310,6 +314,9 @@ func (s *LifeCycleScan) SeeEnqueueAt(at clock.Time) {
 }
 
 func earliest(current *clock.Time, candidate clock.Time) {
+	if candidate.IsZero() {
+		return
+	}
 	if current.IsZero() || candidate.Before(*current) {
 		*current = candidate
 	}

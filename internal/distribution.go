@@ -378,9 +378,11 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 		}
 
 		if len(p.LeaseRequests.Requests) != 0 {
-			leaseDeadline := l.conf.Clock.Now().UTC().Add(l.conf.LeaseTimeout)
+			now := l.conf.Clock.Now().UTC()
+			leaseDeadline := now.Add(l.conf.LeaseTimeout)
 			if err := p.Store.Lease(ctx, p.LeaseRequests, store.LeaseOptions{
 				LeaseDeadline: leaseDeadline,
+				Now:           now,
 			}); err != nil {
 				l.log.Error("while calling store.Partition.Lease()",
 					"partition", p.Info.PartitionNum,
@@ -438,8 +440,13 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 			for _, req := range p.RetryRequests.Requests {
 				req.Err = ErrInternalRetry
 			}
-		} else if l.notifyScheduledRetry(p) {
-			scheduledUpdated = true
+		} else {
+			if p.RetryRequests.UnLeased() > 0 && p.Lifecycle.RunLifecycleBy(l.conf.Clock.Now().UTC()) {
+				lifecycleUpdated = true
+			}
+			if l.notifyScheduledRetry(p) {
+				scheduledUpdated = true
+			}
 		}
 
 		if err := p.Store.TakeAction(ctx, p.LifeCycleRequests, &p.State); err != nil {

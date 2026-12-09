@@ -94,6 +94,66 @@ func TestExampleConfigDecodes(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestExampleConfigApplies uncomments the sample queue and the partition storage entries it may
+// reference, then applies the result. It catches a sample that names a storage backend the same
+// file never defines, which the decoder alone cannot see while the sample stays commented out.
+func TestExampleConfigApplies(t *testing.T) {
+	content, err := os.ReadFile("../example.yaml")
+	require.NoError(t, err)
+
+	file, err := daemon.ReadConfig(strings.NewReader(uncommentSample(string(content))))
+	require.NoError(t, err)
+
+	// The sample points at /data; keep the test inside its temp dirs.
+	if file.QueueStorage.Badger != nil {
+		file.QueueStorage.Badger.StorageDir = t.TempDir()
+	}
+	for i := range file.PartitionStorage {
+		if file.PartitionStorage[i].Badger != nil {
+			file.PartitionStorage[i].Badger.StorageDir = t.TempDir()
+		}
+	}
+
+	conf := &daemon.Config{}
+	ctx := context.Background()
+	require.NoError(t, daemon.ApplyConfigFile(ctx, conf, file, io.Discard))
+	t.Cleanup(func() {
+		require.NoError(t, conf.Service.StorageConfig.Queues.Close(ctx))
+	})
+}
+
+// uncommentSample returns example.yaml with the commented queues section and every commented
+// partition storage entry turned into live config. Prose comments and the other alternative
+// sections (queue storage, auth) stay comments.
+func uncommentSample(content string) string {
+	var out []string
+	var entry, queues bool
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") {
+			entry = false
+			out = append(out, line)
+			continue
+		}
+
+		idx := strings.Index(line, "#")
+		rest := line[idx+1:]
+		text := strings.TrimSpace(rest)
+		switch {
+		case text == "queues:":
+			queues = true
+		case strings.HasPrefix(text, "- name:") && !queues:
+			entry = true
+		}
+		if !entry && !queues {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, rest)
+	}
+	return strings.Join(out, "\n")
+}
+
 func TestApplyConfigFileErrs(t *testing.T) {
 	for _, test := range []struct {
 		name        string

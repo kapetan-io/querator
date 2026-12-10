@@ -94,7 +94,9 @@ func (i *Item) ToProto(in *pb.StorageItem) *pb.StorageItem {
 
 func (i *Item) FromProto(in *pb.StorageItem) *Item {
 	i.LeaseDeadline = in.LeaseDeadline.AsTime()
-	i.ExpireDeadline = in.ExpireDeadline.AsTime()
+	if in.ExpireDeadline != nil {
+		i.ExpireDeadline = in.ExpireDeadline.AsTime()
+	}
 	i.CreatedAt = in.CreatedAt.AsTime()
 	i.Attempts = int(in.Attempts)
 	i.MaxAttempts = int(in.MaxAttempts)

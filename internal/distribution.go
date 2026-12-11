@@ -175,6 +175,18 @@ func (l *Logical) assignCompleteRequests(state *QueueState) {
 				" partition '%d' is failing, retry again", req.Partition)
 			continue
 		}
+		var waitingToMove []byte
+		for _, id := range req.Ids {
+			if p.inUnansweredMove(id) {
+				waitingToMove = id
+				break
+			}
+		}
+		if waitingToMove != nil {
+			req.Err = reply.NewConflict("item(s) cannot be completed; '%s' is being moved "+
+				"to the dead letter queue", waitingToMove)
+			continue
+		}
 		p.CompleteRequests.Add(req)
 	}
 }
@@ -193,6 +205,18 @@ func (l *Logical) assignRetryRequests(state *QueueState) {
 		if p.State.Failures != 0 {
 			req.Err = reply.NewRetryRequest("partition not available;"+
 				" partition '%d' is failing, retry again", req.Partition)
+			continue
+		}
+		var waitingToMove []byte
+		for _, item := range req.Items {
+			if p.inUnansweredMove(item.ID) {
+				waitingToMove = item.ID
+				break
+			}
+		}
+		if waitingToMove != nil {
+			req.Err = reply.NewConflict("item(s) cannot be retried; '%s' is being moved "+
+				"to the dead letter queue", waitingToMove)
 			continue
 		}
 		p.RetryRequests.Add(req)
@@ -383,6 +407,7 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 			if err := p.Store.Lease(ctx, p.LeaseRequests, store.LeaseOptions{
 				LeaseDeadline: leaseDeadline,
 				Now:           now,
+				ExcludedIDs:   p.unansweredMoveIDs(),
 			}); err != nil {
 				l.log.Error("while calling store.Partition.Lease()",
 					"partition", p.Info.PartitionNum,

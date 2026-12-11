@@ -2,10 +2,11 @@ package internal
 
 import (
 	"context"
+	"log/slog"
+
 	"github.com/kapetan-io/querator/internal/store"
 	"github.com/kapetan-io/querator/internal/types"
 	"github.com/kapetan-io/tackle/clock"
-	"log/slog"
 )
 
 const (
@@ -116,6 +117,29 @@ func (p *Partition) Reset() {
 	p.CompleteRequests.Reset()
 	p.RetryRequests.Reset()
 	p.LifeCycleRequests.Reset()
+}
+
+func (p *Partition) inUnansweredMove(id []byte) bool {
+	if p.Lifecycle.UnansweredMove == nil {
+		return false
+	}
+	for _, a := range p.Lifecycle.UnansweredMove.Actions {
+		if string(a.Item.ID) == string(id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Partition) unansweredMoveIDs() []string {
+	if p.Lifecycle.UnansweredMove == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(p.Lifecycle.UnansweredMove.Actions))
+	for _, a := range p.Lifecycle.UnansweredMove.Actions {
+		ids = append(ids, string(a.Item.ID))
+	}
+	return ids
 }
 
 func (p *Partition) Produce(req *types.ProduceRequest) {

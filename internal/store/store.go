@@ -57,6 +57,7 @@ func ForEachQueue(ctx context.Context, queues Queues, visit func(types.QueueInfo
 type LeaseOptions struct {
 	LeaseDeadline clock.Time
 	Now           clock.Time
+	ExcludedIDs   []string
 }
 
 type Queues interface {

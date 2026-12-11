@@ -69,8 +69,16 @@ func (m *MemoryPartition) Lease(_ context.Context, batch types.LeaseBatch, opts 
 	batchIter := batch.Iterator()
 	var count int
 
+	excluded := make(map[string]struct{}, len(opts.ExcludedIDs))
+	for _, id := range opts.ExcludedIDs {
+		excluded[id] = struct{}{}
+	}
+
 	for i, item := range m.mem {
 		if item.IsLeased || !item.EnqueueAt.IsZero() || item.IsExpired(opts.Now) {
+			continue
+		}
+		if _, skip := excluded[string(item.ID)]; skip {
 			continue
 		}
 

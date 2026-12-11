@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -871,19 +872,28 @@ func (p *PostgresPartition) Lease(ctx context.Context, batch types.LeaseBatch, o
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	args := []any{batch.TotalRequested, timeToMicroseconds(opts.Now), time.Time{}}
+	exclude := ""
+	if len(opts.ExcludedIDs) > 0 {
+		placeholders := make([]string, 0, len(opts.ExcludedIDs))
+		for i, id := range opts.ExcludedIDs {
+			placeholders = append(placeholders, fmt.Sprintf("$%d", i+4))
+			args = append(args, id)
+		}
+		exclude = " AND id NOT IN (" + strings.Join(placeholders, ",") + ")\n"
+	}
+
 	query := `
 		SELECT id, source_id, is_leased, lease_deadline, expire_deadline, enqueue_at, created_at,
 		       attempts, max_attempts, reference, encoding, kind, payload
 		FROM ` + p.tableName() + `
 		WHERE is_leased = false AND enqueue_at IS NULL
-		  AND (expire_deadline > $2 OR expire_deadline = $3)
+		  AND (expire_deadline > $2 OR expire_deadline = $3)` + exclude + `
 		ORDER BY id
 		LIMIT $1
 		FOR UPDATE SKIP LOCKED`
 
-	limit := batch.TotalRequested
-
-	rows, err := tx.Query(ctx, query, limit, timeToMicroseconds(opts.Now), time.Time{})
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return errors.Errorf("query items for lease: %w", err)
 	}

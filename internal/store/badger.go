@@ -183,6 +183,12 @@ func (b *BadgerPartition) leaseItems(ctx context.Context, txn *badger.Txn, batch
 
 	batchIter := batch.Iterator()
 	var count int
+
+	excluded := make(map[string]struct{}, len(opts.ExcludedIDs))
+	for _, id := range opts.ExcludedIDs {
+		excluded[id] = struct{}{}
+	}
+
 	iter := txn.NewIterator(badger.IteratorOptions{
 		PrefetchValues: false,
 		PrefetchSize:   100,
@@ -214,6 +220,9 @@ func (b *BadgerPartition) leaseItems(ctx context.Context, txn *badger.Txn, batch
 		}
 
 		if item.IsLeased || item.IsExpired(opts.Now) {
+			continue
+		}
+		if _, skip := excluded[string(item.ID)]; skip {
 			continue
 		}
 

@@ -847,7 +847,15 @@ func (p *MongoPartition) Lease(ctx context.Context, batch types.LeaseBatch, opts
 	coll := p.collection(client)
 
 	cur, err := coll.Find(ctx,
-		bson.M{"is_leased": false, "enqueue_at": bson.M{"$exists": false}},
+		bson.M{
+			"is_leased":  false,
+			"enqueue_at": bson.M{"$exists": false},
+			"$or": bson.A{
+				bson.M{"expire_deadline": toMicros(clock.Time{})},
+				bson.M{"expire_deadline": bson.M{"$gt": toMicros(opts.Now)}},
+				bson.M{"expire_deadline": bson.M{"$exists": false}},
+			},
+		},
 		options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(int64(batch.TotalRequested)))
 	if err != nil {
 		return errors.Errorf("query items for lease: %w", err)
@@ -1397,9 +1405,10 @@ func (p *MongoPartition) ScanForActions(ctx context.Context, scan *types.LifeCyc
 
 		if item.IsLeased {
 			scan.SeeLeaseDeadline(item.LeaseDeadline)
+			return
 		}
 
-		if !item.ExpireDeadline.After(now) {
+		if item.IsExpired(now) {
 			scan.Add(types.Action{
 				Action:       types.ActionItemExpired,
 				PartitionNum: p.info.PartitionNum,

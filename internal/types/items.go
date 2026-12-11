@@ -35,6 +35,10 @@ type Item struct {
 	Payload        []byte
 }
 
+func (i *Item) IsExpired(now clock.Time) bool {
+	return !i.ExpireDeadline.IsZero() && !i.ExpireDeadline.After(now)
+}
+
 func (i *Item) Compare(r *Item) bool {
 	if !bytes.Equal(i.ID, r.ID) {
 		return false
@@ -90,7 +94,9 @@ func (i *Item) ToProto(in *pb.StorageItem) *pb.StorageItem {
 
 func (i *Item) FromProto(in *pb.StorageItem) *Item {
 	i.LeaseDeadline = in.LeaseDeadline.AsTime()
-	i.ExpireDeadline = in.ExpireDeadline.AsTime()
+	if in.ExpireDeadline != nil {
+		i.ExpireDeadline = in.ExpireDeadline.AsTime()
+	}
 	i.CreatedAt = in.CreatedAt.AsTime()
 	i.Attempts = int(in.Attempts)
 	i.MaxAttempts = int(in.MaxAttempts)
@@ -310,6 +316,9 @@ func (s *LifeCycleScan) SeeEnqueueAt(at clock.Time) {
 }
 
 func earliest(current *clock.Time, candidate clock.Time) {
+	if candidate.IsZero() {
+		return
+	}
 	if current.IsZero() || candidate.Before(*current) {
 		*current = candidate
 	}

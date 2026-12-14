@@ -447,24 +447,204 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 		}()
 		c, ctx := d.MustClient(), d.Context()
 
-		// Both items expire after 24 hours but are not enqueued until 48 hours, so no lifecycle pass
-		// sees them while they are scheduled.
+		// Both items are scheduled for enqueue at 48 hours, so their expiration
+		// deadlines are 24 hours after they are enqueued. No lifecycle pass sees them while they are scheduled.
 		queueName := random.String("queue-", 10)
 		createOnePartitionQueue(t, ctx, c, queueName)
 		produceScheduled(t, ctx, c, queueName, 2, now.Now().UTC().Add(48*clock.Hour))
 		now.Advance(24*clock.Hour + clock.Second)
 		waitForPageWritten(t, ctx, c, queueName)
 
-		// The scheduled write enqueues item-00000 and then fails, so the item is no longer scheduled
-		// and its expire deadline has passed. Only a lifecycle pass removes it.
+		// The scheduled write enqueues item-00000 and then fails, leaving item-00001 scheduled.
+		// Only a lifecycle pass removes item-00000 once its deadline (48h + 24h) passes.
 		spy.FailScheduledWritesAfterFirstItem()
 		now.Advance(24*clock.Hour + clock.Second)
 		require.Eventually(t, func() bool {
 			return scheduledCount(ctx, c, queueName) == 1
 		}, 5*clock.Second, 20*clock.Millisecond)
+		now.Advance(24 * clock.Hour)
 		require.Eventually(t, func() bool {
 			return partitionTotal(t, ctx, c, queueName) == 0
+		}, 10*clock.Second, 20*clock.Millisecond)
+	})
+
+	t.Run("ScheduledItemExpiresAfterEnqueue", func(t *testing.T) {
+		// verifies that a scheduled item’s expiration timer starts when it is actually enqueued,
+		// not when it is first produced
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		d := newDaemon(t, 60*clock.Second, svc.Config{StorageConfig: setup(), Clock: now, WriteTimeout: pageWriteTimeout})
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		c, ctx := d.MustClient(), d.Context()
+
+		queueName := random.String("queue-", 10)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "1m0s",
+			ExpireTimeout:       "2h0m0s",
+			RequestedPartitions: 1,
+		})
+
+		start := now.Now().UTC()
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items: []*pb.QueueProduceItem{
+				{Reference: "scheduled", Bytes: []byte("x"), EnqueueAt: timestamppb.New(start.Add(10 * clock.Minute))},
+				{Reference: "later", Bytes: []byte("x"), EnqueueAt: timestamppb.New(start.Add(30 * clock.Minute))},
+			},
+		}))
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items:          []*pb.QueueProduceItem{{Reference: "sacrificial", Bytes: []byte("x")}},
+		}))
+
+		// A scheduled item is not in the queue yet, so its expire clock starts at EnqueueAt:
+		// the deadlines are EnqueueAt + ExpireTimeout, not produce time + ExpireTimeout.
+		var scheduled pb.StorageItemsListResponse
+		require.NoError(t, c.StorageScheduledList(ctx, queueName, 0, &scheduled, &querator.ListOptions{Limit: 10}))
+		require.Len(t, scheduled.Items, 2)
+		assert.WithinDuration(t, start.Add(2*clock.Hour+10*clock.Minute),
+			findInStorageList("scheduled", &scheduled).ExpireDeadline.AsTime(), clock.Microsecond)
+		assert.WithinDuration(t, start.Add(2*clock.Hour+30*clock.Minute),
+			findInStorageList("later", &scheduled).ExpireDeadline.AsTime(), clock.Microsecond)
+
+		// Leasing and completing the sacrificial item arms a lease deadline. The lifecycle run
+		// for it, while both scheduled items are still waiting, is what used to forget their
+		// expire deadlines and leave the next lifecycle run decades away.
+		sacrificial := leaseOne(t, ctx, c, queueName)
+		require.Equal(t, "sacrificial", sacrificial.Reference)
+		require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+			QueueName:      queueName,
+			Partition:      0,
+			RequestTimeout: "5s",
+			Ids:            []string{sacrificial.Id},
+		}))
+
+		now.Advance(clock.Minute + clock.Second)
+		waitForLifecycleRun(t, ctx, c, queueName)
+
+		now.Advance(9*clock.Minute - clock.Second)
+		untilEnqueued(t, ctx, c, queueName, "scheduled")
+
+		// Enqueueing re-arms the lifecycle at the enqueued item's expire deadline. The poll
+		// only waits for the re-armed run to be due within the deadline window; the precise
+		// check below allows the microsecond truncation of the PostgreSQL and MongoDB stores.
+		require.Eventually(t, func() bool {
+			var stats pb.QueueStatsResponse
+			if err := c.QueueStats(ctx, &pb.QueueStatsRequest{QueueName: queueName}, &stats); err != nil {
+				return false
+			}
+			if len(stats.LogicalQueues) != 1 || len(stats.LogicalQueues[0].Partitions) != 1 {
+				return false
+			}
+			next, err := clock.ParseDuration(stats.LogicalQueues[0].Partitions[0].NextLifecycleRun)
+			return err == nil && next > 0 && next <= 2*clock.Hour
 		}, 5*clock.Second, 20*clock.Millisecond)
+		assert.WithinDuration(t, start.Add(2*clock.Hour+10*clock.Minute),
+			now.Now().Add(nextLifecycleRun(t, ctx, c, queueName)), clock.Microsecond)
+
+		// At produced+2h the scheduled item has not reached its deadline (EnqueueAt+2h), so
+		// it is still waiting to be leased, and so is "later", enqueued at +30m.
+		now.Advance(110 * clock.Minute)
+		var items pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &items, nil))
+		require.NotNil(t, findInStorageList("scheduled", &items))
+		require.NotNil(t, findInStorageList("later", &items))
+
+		now.Advance(10*clock.Minute + clock.Second)
+		require.Eventually(t, func() bool {
+			var list pb.StorageItemsListResponse
+			if err := c.StorageItemsList(ctx, queueName, 0, &list, nil); err != nil {
+				return false
+			}
+			return findInStorageList("scheduled", &list) == nil &&
+				findInStorageList("later", &list) != nil
+		}, 10*clock.Second, 20*clock.Millisecond)
+
+		now.Advance(20 * clock.Minute)
+		require.Eventually(t, func() bool {
+			return partitionTotal(t, ctx, c, queueName) == 0
+		}, 10*clock.Second, 20*clock.Millisecond)
+	})
+
+	t.Run("RetryPastDeadlineExpiresAtRetryAt", func(t *testing.T) {
+		// verifies that retrying an item does not reset its original expiration deadline
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		d := newDaemon(t, 60*clock.Second, svc.Config{StorageConfig: setup(), Clock: now, WriteTimeout: pageWriteTimeout})
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		c, ctx := d.MustClient(), d.Context()
+
+		queueName := random.String("queue-", 10)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "1m0s",
+			ExpireTimeout:       "10m0s",
+			RequestedPartitions: 1,
+		})
+
+		start := now.Now().UTC()
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items:          []*pb.QueueProduceItem{{Reference: "retried", Bytes: []byte("x")}},
+		}))
+		leased := leaseOne(t, ctx, c, queueName)
+		var leasedList pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &leasedList, nil))
+		leasedItem := findInStorageList("retried", &leasedList)
+		require.NotNil(t, leasedItem)
+		deadline := leasedItem.ExpireDeadline.AsTime()
+		assert.WithinDuration(t, start.Add(10*clock.Minute), deadline, clock.Microsecond)
+
+		// A retry for after the deadline keeps the original deadline: a consumer already
+		// had this item, so the retry does not restart its expire clock.
+		require.NoError(t, c.QueueRetry(ctx, &pb.QueueRetryRequest{
+			QueueName: queueName,
+			Partition: 0,
+			Items: []*pb.QueueRetryItem{{
+				Id:      leased.Id,
+				RetryAt: timestamppb.New(start.Add(20 * clock.Minute)),
+			}},
+		}))
+
+		var scheduled pb.StorageItemsListResponse
+		require.NoError(t, c.StorageScheduledList(ctx, queueName, 0, &scheduled, &querator.ListOptions{Limit: 10}))
+		require.Len(t, scheduled.Items, 1)
+		assert.WithinDuration(t, deadline, scheduled.Items[0].ExpireDeadline.AsTime(), clock.Microsecond)
+
+		// Past the original deadline but before RetryAt, the item is still scheduled: expiry
+		// is not checked while it waits.
+		now.Advance(11 * clock.Minute)
+		require.Eventually(t, func() bool {
+			var list pb.StorageItemsListResponse
+			if err := c.StorageScheduledList(ctx, queueName, 0, &list, nil); err != nil {
+				return false
+			}
+			return findInStorageList("retried", &list) != nil
+		}, 5*clock.Second, 20*clock.Millisecond)
+		var items pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &items, nil))
+		assert.Nil(t, findInStorageList("retried", &items))
+
+		// At RetryAt it enqueues already expired, so the lifecycle removes it at once and
+		// no consumer can lease it.
+		now.Advance(9*clock.Minute + clock.Second)
+		require.Eventually(t, func() bool {
+			return partitionTotal(t, ctx, c, queueName) == 0 && scheduledCount(ctx, c, queueName) == 0
+		}, 10*clock.Second, 20*clock.Millisecond)
 	})
 
 	t.Run("RequestsAreServedBetweenPages", func(t *testing.T) {

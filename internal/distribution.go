@@ -90,8 +90,13 @@ func (l *Logical) notifyExpired(p *Partition) bool {
 func (l *Logical) assignProduceRequests(state *QueueState) {
 	load := state.load
 	for _, req := range state.Producers.Requests {
+		now := l.conf.Clock.Now().UTC()
 		for _, item := range req.Items {
-			item.ExpireDeadline = l.conf.Clock.Now().UTC().Add(l.conf.ExpireTimeout)
+			start := now
+			if item.EnqueueAt.After(now) {
+				start = item.EnqueueAt
+			}
+			item.ExpireDeadline = start.Add(l.conf.ExpireTimeout)
 		}
 
 		info, ok := placement.ProduceInto(load.queue, load.unleased, load.failing)

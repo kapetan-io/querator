@@ -183,6 +183,7 @@ func (b *BadgerPartition) leaseItems(ctx context.Context, txn *badger.Txn, batch
 
 	batchIter := batch.Iterator()
 	var count int
+
 	iter := txn.NewIterator(badger.IteratorOptions{
 		PrefetchValues: false,
 		PrefetchSize:   100,

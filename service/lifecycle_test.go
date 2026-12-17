@@ -2,10 +2,12 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/duh-rpc/duh-go"
 	"github.com/kapetan-io/querator"
 	"github.com/kapetan-io/querator/internal/store"
 	pb "github.com/kapetan-io/querator/proto"
@@ -432,6 +434,155 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 		// And it can still be leased.
 		lease := leaseOne(t, ctx, c, queueName)
 		assert.Equal(t, "no-deadline", lease.Reference)
+	})
+
+	t.Run("UnansweredDeadLetterMoveHidesItems", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		d := newDaemon(t, 60*clock.Second, svc.Config{
+			StorageConfig: setup(),
+			Clock:         now,
+			WriteTimeout:  200 * clock.Millisecond,
+		})
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		c, ctx := d.MustClient(), d.Context()
+
+		dlqName := random.String("dlq-", 10)
+		createOnePartitionQueue(t, ctx, c, dlqName)
+		// The paused dead letter queue cannot answer a move, so every move below
+		// stays unanswered until it is resumed at the end of the test.
+		require.NoError(t, d.Service().PauseQueue(ctx, dlqName))
+
+		queueName := random.String("queue-", 10)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "1m0s",
+			ExpireTimeout:       "24h0m0s",
+			MaxAttempts:         1,
+			DeadQueue:           dlqName,
+			RequestedPartitions: 1,
+		})
+		expQueueName := random.String("queue-", 10)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           expQueueName,
+			LeaseTimeout:        "1m0s",
+			ExpireTimeout:       "2m0s",
+			DeadQueue:           dlqName,
+			RequestedPartitions: 1,
+		})
+
+		produce := func(queue string, ref string) {
+			require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+				QueueName:      queue,
+				RequestTimeout: "5s",
+				Items:          []*pb.QueueProduceItem{{Reference: ref, Bytes: []byte("x")}},
+			}))
+		}
+		produce(queueName, "move-item")
+		produce(expQueueName, "expiring-item")
+
+		var lease pb.QueueLeaseResponse
+		require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+			ClientId:       random.String("client-", 10),
+			RequestTimeout: "3s",
+			QueueName:      queueName,
+			BatchSize:      1,
+		}, &lease))
+		require.Len(t, lease.Items, 1)
+
+		// The lease on "move-item" reaches max attempts and expired lease so it expires, and
+		// "expiring-item" passes its expire deadline. Both moves go unanswered.
+		now.Advance(3 * clock.Minute)
+		waitForLifecycleRun(t, ctx, c, queueName)
+		waitForLifecycleRun(t, ctx, c, expQueueName)
+
+		var list pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &list, nil))
+		require.NotNil(t, findInStorageList("move-item", &list))
+		require.NoError(t, c.StorageItemsList(ctx, expQueueName, 0, &list, nil))
+		require.NotNil(t, findInStorageList("expiring-item", &list))
+
+		assertMoveRejected := func(err error) {
+			require.Error(t, err)
+			var e duh.Error
+			require.True(t, errors.As(err, &e))
+			assert.Equal(t, duh.CodeBadRequest, e.Code())
+			assert.Contains(t, e.Message(), "dead letter")
+		}
+
+		// While the move is unanswered, the consumer cannot retry or complete
+		// "move-item", even though its lease has expired.
+		assertMoveRejected(c.QueueRetry(ctx, &pb.QueueRetryRequest{
+			QueueName: queueName,
+			Partition: lease.Partition,
+			Items:     []*pb.QueueRetryItem{{Id: lease.Items[0].Id}},
+		}))
+		assertMoveRejected(c.QueueRetry(ctx, &pb.QueueRetryRequest{
+			QueueName: queueName,
+			Partition: lease.Partition,
+			Items: []*pb.QueueRetryItem{{
+				Id:      lease.Items[0].Id,
+				RetryAt: timestamppb.New(now.Now().Add(clock.Minute)),
+			}},
+		}))
+		assertMoveRejected(c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+			QueueName:      queueName,
+			Partition:      lease.Partition,
+			RequestTimeout: "5s",
+			Ids:            []string{lease.Items[0].Id},
+		}))
+
+		// Nor can a consumer lease "expiring-item" out of its unanswered move.
+		var nextLease pb.QueueLeaseResponse
+		var leaseErr error
+		backgroundCall{
+			Call: func() {
+				leaseErr = c.QueueLease(ctx, &pb.QueueLeaseRequest{
+					ClientId:       random.String("client-", 10),
+					RequestTimeout: "10s",
+					QueueName:      expQueueName,
+					BatchSize:      1,
+				}, &nextLease)
+			},
+			While: func() {
+				require.NoError(t, untilLeaseClientWaiting(t, c, expQueueName, 1))
+				now.Advance(11 * clock.Second)
+			},
+		}.run()
+		require.Error(t, leaseErr)
+		require.Empty(t, nextLease.Items)
+
+		// The rejected calls changed nothing in the source queues.
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &list, nil))
+		require.NotNil(t, findInStorageList("move-item", &list))
+		require.NoError(t, c.StorageItemsList(ctx, expQueueName, 0, &list, nil))
+		require.NotNil(t, findInStorageList("expiring-item", &list))
+
+		// Once the dead letter queue answers, each move settles exactly once:
+		// the source copies are deleted and one copy of each item is stored.
+		require.NoError(t, d.Service().ResumeQueue(ctx, dlqName))
+		require.Eventually(t, func() bool {
+			var source, expSource, dlq pb.StorageItemsListResponse
+			if err := c.StorageItemsList(ctx, queueName, 0, &source, nil); err != nil {
+				return false
+			}
+			if err := c.StorageItemsList(ctx, expQueueName, 0, &expSource, nil); err != nil {
+				return false
+			}
+			if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+				return false
+			}
+			return findInStorageList("move-item", &source) == nil &&
+				findInStorageList("expiring-item", &expSource) == nil &&
+				len(dlq.Items) == 2 &&
+				findInStorageList("move-item", &dlq) != nil &&
+				findInStorageList("expiring-item", &dlq) != nil
+		}, 10*clock.Second, 20*clock.Millisecond)
 	})
 
 	t.Run("ScheduledWriteFailingPartwayRemovesExpiredItem", func(t *testing.T) {

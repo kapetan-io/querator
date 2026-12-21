@@ -327,15 +327,173 @@ func testRetry(t *testing.T, setup NewStorageFunc, tearDown func()) {
 			Items:     []*pb.QueueRetryItem{{Id: finalLease.Id}},
 		}))
 
-		// Verify the first item was successfully requeued
-		require.NoError(t, c.StorageItemsList(ctx, queueName, int(finalLeaseResponse.Partition), &sourceResp, nil))
-		item = findInStorageList(ref, &sourceResp)
-		require.NotNil(t, item)
-		assert.False(t, item.IsLeased)
-		assert.Equal(t, int32(2), item.Attempts)
+		// The retry returned the item, but it has used both leases: the
+		// lifecycle moves it to the dead letter queue instead of leasing
+		// it a third time.
+		now.Advance(clock.Second)
+		require.Eventually(t, func() bool {
+			var source, dlq pb.StorageItemsListResponse
+			if err := c.StorageItemsList(ctx, queueName, int(finalLeaseResponse.Partition), &source, nil); err != nil {
+				return false
+			}
+			if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+				return false
+			}
+			return findInStorageList(ref, &source) == nil && findInStorageList(ref, &dlq) != nil
+		}, 5*clock.Second, 20*clock.Millisecond)
+	})
 
-		require.NoError(t, c.StorageItemsList(ctx, dlqName, 0, &dlqResp, nil))
-		assert.Empty(t, dlqResp.Items)
+	t.Run("MaxAttemptsRetriedItemIsNotLeasedAgain", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		d := newDaemon(t, 60*clock.Second, svc.Config{
+			StorageConfig: setup(),
+			Clock:         now,
+		})
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		c, ctx := d.MustClient(), d.Context()
+
+		dlqName := random.String("dlq-", 10)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           dlqName,
+			LeaseTimeout:        LeaseTimeout,
+			ExpireTimeout:       ExpireTimeout,
+			RequestedPartitions: 1,
+		})
+
+		queueName := random.String("queue-", 10)
+		scheduledQueueName := random.String("queue-", 10)
+		plainQueueName := random.String("queue-", 10)
+		for _, queue := range []struct {
+			Name string
+			Dead string
+		}{
+			{Name: queueName, Dead: dlqName},
+			{Name: scheduledQueueName, Dead: dlqName},
+			{Name: plainQueueName},
+		} {
+			createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+				QueueName:           queue.Name,
+				LeaseTimeout:        "1m0s",
+				ExpireTimeout:       "24h0m0s",
+				RequestedPartitions: 1,
+				MaxAttempts:         2,
+				DeadQueue:           queue.Dead,
+			})
+		}
+
+		produce := func(queue string, ref string) {
+			require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+				QueueName:      queue,
+				RequestTimeout: "5s",
+				Items:          []*pb.QueueProduceItem{{Reference: ref, Bytes: []byte("x")}},
+			}))
+		}
+		takeLease := func(queue string) *pb.QueueLeaseResponse {
+			var resp pb.QueueLeaseResponse
+			require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+				ClientId:       random.String("client-", 10),
+				RequestTimeout: "5s",
+				QueueName:      queue,
+				BatchSize:      1,
+			}, &resp))
+			require.Len(t, resp.Items, 1)
+			return &resp
+		}
+		retry := func(queue string, resp *pb.QueueLeaseResponse, retryAt *timestamppb.Timestamp) {
+			require.NoError(t, c.QueueRetry(ctx, &pb.QueueRetryRequest{
+				QueueName: queue,
+				Partition: resp.Partition,
+				Items:     []*pb.QueueRetryItem{{Id: resp.Items[0].Id, RetryAt: retryAt}},
+			}))
+		}
+		assertNoLease := func(queue string) {
+			var resp pb.QueueLeaseResponse
+			var leaseErr error
+			backgroundCall{
+				Call: func() {
+					leaseErr = c.QueueLease(ctx, &pb.QueueLeaseRequest{
+						ClientId:       random.String("client-", 10),
+						RequestTimeout: "10s",
+						QueueName:      queue,
+						BatchSize:      1,
+					}, &resp)
+				},
+				While: func() {
+					require.NoError(t, untilLeaseClientWaiting(t, c, queue, 1))
+					now.Advance(11 * clock.Second)
+				},
+			}.run()
+			require.Error(t, leaseErr)
+			require.Empty(t, resp.Items)
+		}
+		waitInDlq := func(queue string, ref string) {
+			require.Eventually(t, func() bool {
+				var source, dlq pb.StorageItemsListResponse
+				if err := c.StorageItemsList(ctx, queue, 0, &source, nil); err != nil {
+					return false
+				}
+				if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+					return false
+				}
+				return findInStorageList(ref, &source) == nil && findInStorageList(ref, &dlq) != nil
+			}, 10*clock.Second, 20*clock.Millisecond)
+		}
+
+		// Immediate retries: two leases are allowed, a third is not.
+		produce(queueName, "immediate")
+		first := takeLease(queueName)
+		assert.Equal(t, int32(1), first.Items[0].Attempts)
+		retry(queueName, first, nil)
+		second := takeLease(queueName)
+		assert.Equal(t, int32(2), second.Items[0].Attempts)
+		retry(queueName, second, nil)
+		assertNoLease(queueName)
+		waitInDlq(queueName, "immediate")
+
+		// A scheduled retry of the final lease is enqueued at RetryAt and
+		// then dead-lettered instead of leased a third time.
+		produce(scheduledQueueName, "scheduled")
+		first = takeLease(scheduledQueueName)
+		retry(scheduledQueueName, first, nil)
+		second = takeLease(scheduledQueueName)
+		assert.Equal(t, int32(2), second.Items[0].Attempts)
+		retry(scheduledQueueName, second, timestamppb.New(now.Now().Add(clock.Minute)))
+		require.Eventually(t, func() bool {
+			var list pb.StorageItemsListResponse
+			if err := c.StorageScheduledList(ctx, scheduledQueueName, 0, &list, nil); err != nil {
+				return false
+			}
+			return findInStorageList("scheduled", &list) != nil
+		}, 5*clock.Second, 20*clock.Millisecond)
+		now.Advance(2 * clock.Minute)
+		assertNoLease(scheduledQueueName)
+		waitInDlq(scheduledQueueName, "scheduled")
+
+		// Without a dead letter queue the item is deleted instead.
+		produce(plainQueueName, "plain")
+		first = takeLease(plainQueueName)
+		retry(plainQueueName, first, nil)
+		second = takeLease(plainQueueName)
+		assert.Equal(t, int32(2), second.Items[0].Attempts)
+		retry(plainQueueName, second, nil)
+		assertNoLease(plainQueueName)
+		require.Eventually(t, func() bool {
+			var list pb.StorageItemsListResponse
+			if err := c.StorageItemsList(ctx, plainQueueName, 0, &list, nil); err != nil {
+				return false
+			}
+			return findInStorageList("plain", &list) == nil
+		}, 10*clock.Second, 20*clock.Millisecond)
+
+		var dlq pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, dlqName, 0, &dlq, nil))
+		assert.Len(t, dlq.Items, 2)
 	})
 
 	t.Run("ScheduledRetry", func(t *testing.T) {

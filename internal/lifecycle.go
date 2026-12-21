@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"fmt"
+
 	"github.com/dustin/go-humanize"
 	"github.com/kapetan-io/errors"
 	"github.com/kapetan-io/querator/internal/types"
@@ -50,7 +51,7 @@ func (l *Logical) runLifecycle(state *QueueState) {
 	for _, a := range pass.Scan.Actions {
 		switch a.Action {
 		case types.ActionLeaseExpired:
-			if partition.Info.Queue.MaxAttempts != 0 && a.Item.Attempts >= partition.Info.Queue.MaxAttempts {
+			if a.Item.AtMaxAttempts(partition.Info.Queue.MaxAttempts) {
 				if partition.Info.Queue.DeadQueue != "" {
 					a.Action = types.ActionItemMaxAttempts
 					dlqActions = append(dlqActions, a)
@@ -299,7 +300,11 @@ func (l *Logical) enqueueScheduled(partition *Partition, now clock.Time) error {
 	err = partition.Store.TakeAction(ctx, batch, &partition.State)
 	cancel()
 	for _, a := range pass.Scan.Actions {
-		partition.Lifecycle.RunLifecycleBy(a.Item.ExpireDeadline)
+		due := a.Item.ExpireDeadline
+		if a.Item.AtMaxAttempts(partition.Info.Queue.MaxAttempts) {
+			due = now
+		}
+		partition.Lifecycle.RunLifecycleBy(due)
 	}
 	if err != nil {
 		pass.Scan.Pivot, pass.Scan.Last = pivot, last

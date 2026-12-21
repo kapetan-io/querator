@@ -106,8 +106,7 @@ message QueueLeaseItem {
   // A unique id which identifies an item in a queue
   string id = 4;
 
-  // The number of times this item has been retried or leased and timed out during
-  // processing by a consumer.
+  // The number of times this item has been leased.
   int32  attempts = 5;
 
   // The date time that Querator will offer up this item to another consumer
@@ -224,7 +223,7 @@ message QueueInfo {
   // to the dead letter queue. Example: '24h', '60m', '10s'
   string expireTimeout = 7 [json_name = "expire_timeout"];
 
-  // The maximum number of times this item can be retried by a consumer before it is
+  // The maximum number of times this item may be leased before it is
   // placed in the dead letter queue or removed. Infinite attempts if max_attempts is set to '0'
   // `lease_timeout` violations are included as attempts
   int32 maxAttempts = 8 [json_name = "max_attempts"];

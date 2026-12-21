@@ -108,7 +108,7 @@ message QueuesUpdateRequest {
   // Example: '24h', '60m', '10s'
   string expireTimeout = 7 [json_name = "expire_timeout"];
 
-  // The maximum number of times an item can be retried by a consumer before it is placed in
+  // The maximum number of times an item may be leased before it is placed in
   // the dead letter queue or removed. Left out, the current limit is kept. '0' allows
   // unlimited attempts.
   optional int32 maxAttempts = 8 [json_name = "max_attempts"];

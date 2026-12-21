@@ -214,7 +214,7 @@ func (b *BadgerPartition) leaseItems(ctx context.Context, txn *badger.Txn, batch
 			return nil, errors.Errorf("during Decode(): %w", err)
 		}
 
-		if item.IsLeased || item.IsExpired(opts.Now) {
+		if item.IsLeased || item.IsExpired(opts.Now) || item.AtMaxAttempts(b.info.Queue.MaxAttempts) {
 			continue
 		}
 
@@ -837,6 +837,15 @@ func (b *BadgerPartition) ScanForActions(ctx context.Context, scan *types.LifeCy
 				return
 			}
 			scan.SeeLeaseDeadline(item.LeaseDeadline)
+			return
+		}
+		if item.AtMaxAttempts(b.info.Queue.MaxAttempts) {
+			scan.Add(types.Action{
+				Action:       types.ActionItemMaxAttempts,
+				PartitionNum: b.info.PartitionNum,
+				Queue:        b.info.Queue.Name,
+				Item:         *item,
+			})
 			return
 		}
 		if item.IsExpired(now) {

@@ -3,11 +3,12 @@ package types
 import (
 	"bytes"
 	"fmt"
+	"slices"
+	"strings"
+
 	pb "github.com/kapetan-io/querator/proto"
 	"github.com/kapetan-io/tackle/clock"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"slices"
-	"strings"
 )
 
 type ItemID []byte
@@ -37,6 +38,10 @@ type Item struct {
 
 func (i *Item) IsExpired(now clock.Time) bool {
 	return !i.ExpireDeadline.IsZero() && !i.ExpireDeadline.After(now)
+}
+
+func (i *Item) AtMaxAttempts(max int) bool {
+	return max != 0 && i.Attempts >= max
 }
 
 func (i *Item) Compare(r *Item) bool {

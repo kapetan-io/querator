@@ -477,7 +477,7 @@ type QueuesUpdateRequest struct {
 	// to the dead letter queue. Left out, empty or '0s', the current expire timeout is kept.
 	// Example: '24h', '60m', '10s'
 	ExpireTimeout string `protobuf:"bytes,7,opt,name=expireTimeout,json=expire_timeout,proto3" json:"expireTimeout,omitempty"`
-	// The maximum number of times an item can be retried by a consumer before it is placed in
+	// The maximum number of times an item may be leased before it is placed in
 	// the dead letter queue or removed. Left out, the current limit is kept. '0' allows
 	// unlimited attempts.
 	MaxAttempts *int32 `protobuf:"varint,8,opt,name=maxAttempts,json=max_attempts,proto3,oneof" json:"maxAttempts,omitempty"`

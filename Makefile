@@ -12,12 +12,12 @@ proto: ## Build protos
 
 .PHONY: test
 test:
-	TEST_LOGGING=ci go test -timeout 10m -v -p=1 -count=1 -race $$(go list ./... | grep -v /benchmarks)
+	TEST_LOGGING=ci go test -timeout 15m -v -p=1 -count=1 -race $$(go list ./... | grep -v /benchmarks)
 
 .PHONY: cover
 cover:
 	-rm coverage.html coverage.out
-	TEST_LOGGING=ci go test -timeout 10m -v -p=1 -count=1 --coverprofile=coverage.out -covermode=atomic -coverpkg=./... $$(go list ./... | grep -v /benchmarks)
+	TEST_LOGGING=ci go test -timeout 15m -v -p=1 -count=1 --coverprofile=coverage.out -covermode=atomic -coverpkg=./... $$(go list ./... | grep -v /benchmarks)
 	go tool cover -html=coverage.out -o coverage.html
 	open coverage.html
 

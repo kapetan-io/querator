@@ -917,6 +917,23 @@ func lastItemID(txn *badger.Txn) []byte {
 	return iter.Item().KeyCopy(nil)
 }
 
+func (b *BadgerPartition) seedUID(db *badger.DB) error {
+	return db.View(func(txn *badger.Txn) error {
+		last := lastItemID(txn)
+		if last == nil {
+			return nil
+		}
+		id, err := ksuid.Parse(string(last))
+		if err != nil {
+			return errors.Errorf("parsing largest item id '%s': %w", last, err)
+		}
+		if ksuid.Compare(id, b.uid) > 0 {
+			b.uid = id
+		}
+		return nil
+	})
+}
+
 type badgerWrite struct {
 	key    []byte
 	value  []byte
@@ -1231,6 +1248,14 @@ func (b *BadgerPartition) getDB() (*badger.DB, error) {
 	if err != nil {
 		b.mu.Unlock()
 		return nil, errors.Errorf("while opening db '%s': %w", dir, err)
+	}
+	if err := b.seedUID(db); err != nil {
+		cerr := db.Close()
+		b.mu.Unlock()
+		if cerr != nil {
+			return nil, errors.Errorf("while seeding uid: %v; closing db: %w", err, cerr)
+		}
+		return nil, errors.Errorf("while seeding uid: %w", err)
 	}
 	b.db = db
 	b.mu.Unlock()

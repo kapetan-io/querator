@@ -315,8 +315,7 @@ type QueueLeaseItem struct {
 	Reference string `protobuf:"bytes,3,opt,name=reference,proto3" json:"reference,omitempty"`
 	// A unique id which identifies an item in a queue
 	Id string `protobuf:"bytes,4,opt,name=id,proto3" json:"id,omitempty"`
-	// The number of times this item has been retried or leased and timed out during
-	// processing by a consumer.
+	// The number of times this item has been leased.
 	Attempts int32 `protobuf:"varint,5,opt,name=attempts,proto3" json:"attempts,omitempty"`
 	// The date time that Querator will offer up this item to another consumer
 	// If the consumer reserving this item has not marked it complete.
@@ -906,7 +905,7 @@ type QueueInfo struct {
 	// How long the item can wait in the queue regardless of attempts before it is moved
 	// to the dead letter queue. Example: '24h', '60m', '10s'
 	ExpireTimeout string `protobuf:"bytes,7,opt,name=expireTimeout,json=expire_timeout,proto3" json:"expireTimeout,omitempty"`
-	// The maximum number of times this item can be retried by a consumer before it is
+	// The maximum number of times this item may be leased before it is
 	// placed in the dead letter queue or removed. Infinite attempts if max_attempts is set to '0'
 	// `lease_timeout` violations are included as attempts
 	MaxAttempts int32 `protobuf:"varint,8,opt,name=maxAttempts,json=max_attempts,proto3" json:"maxAttempts,omitempty"`

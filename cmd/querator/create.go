@@ -28,7 +28,7 @@ func init() {
 	createCommand.Flags().StringVar(&flags.ExpireTimeout, "expire-timeout",
 		"", "Item expiration timeout (defaults to 60x the lease-timeout if not provided)")
 	createCommand.Flags().Int32Var(&flags.MaxAttempts, "max-attempts",
-		0, "Maximum retry attempts (0 for unlimited)")
+		0, "Maximum lease attempts (0 for unlimited)")
 	createCommand.Flags().StringVar(&flags.DeadQueue, "dead-queue",
 		"", "Dead letter queue name")
 	createCommand.Flags().StringVar(&flags.ReferenceCreate, "reference",

@@ -901,13 +901,15 @@ func (p *PostgresPartition) Lease(ctx context.Context, batch types.LeaseBatch, o
 		FROM ` + p.tableName() + `
 		WHERE is_leased = false AND enqueue_at IS NULL
 		  AND (expire_deadline > $2 OR expire_deadline = $3)
+		  AND ($4 = 0 OR attempts < $4)
 		ORDER BY id
 		LIMIT $1
 		FOR UPDATE SKIP LOCKED`
 
 	limit := batch.TotalRequested
 
-	rows, err := tx.Query(ctx, query, limit, timeToMicroseconds(opts.Now), time.Time{})
+	rows, err := tx.Query(ctx, query, limit, timeToMicroseconds(opts.Now), time.Time{},
+		p.info.Queue.MaxAttempts)
 	if err != nil {
 		return errors.Errorf("query items for lease: %w", err)
 	}
@@ -1627,6 +1629,16 @@ func (p *PostgresPartition) ScanForActions(ctx context.Context, scan *types.Life
 
 		if item.IsLeased {
 			scan.SeeLeaseDeadline(item.LeaseDeadline)
+			return
+		}
+
+		if item.EnqueueAt.IsZero() && item.AtMaxAttempts(p.info.Queue.MaxAttempts) {
+			scan.Add(types.Action{
+				Action:       types.ActionItemMaxAttempts,
+				PartitionNum: p.info.PartitionNum,
+				Queue:        p.info.Queue.Name,
+				Item:         item,
+			})
 			return
 		}
 

@@ -206,8 +206,7 @@ paths:
       description: >
         Retry an item to be processed again at a later date/time. Once the
         `retry_at` time is reached, querator will enqueue this item into the
-        specified queue and the `attempted` counter for this item will increment
-        by 1. 
+        specified queue.
 
 
         If the item should not be retried, but failed immediately. Set `dead:
@@ -1118,8 +1117,8 @@ components:
         max_attempts:
           type: integer
           description: >-
-            The maximum number of times an item can be retried by a consumer
-            before it is placed in the dead letter queue or removed. Left out,
+            The maximum number of times an item may be leased before it is
+            placed in the dead letter queue or removed. Left out,
             the current limit is kept. '0' allows unlimited attempts.
         requested_partitions:
           type: integer
@@ -1624,8 +1623,7 @@ components:
         attempts:
           type: integer
           description: >-
-            The number of times this item has been retried or leased, and timed
-            out during processing by a consumer
+            The number of times this item has been leased.
         lease_deadline:
           type: string
           format: date-time
@@ -1666,8 +1664,7 @@ components:
           description: >-
             The timestamp after which the item will be queued to the
             queue/partition specified. If `retry_at` is empty the item will be
-            immediately re-added to the queue and the attempts counter
-            incremented.
+            immediately re-added to the queue.
         dead:
           type: boolean
           description: >-
@@ -1787,8 +1784,8 @@ components:
         max_attempts:
           type: integer
           description: >-
-            The maximum number of times an item can be retried by a consumer
-            before it is placed in the dead letter queue or removed. 
+            The maximum number of times an item may be leased before it is
+            placed in the dead letter queue or removed.
             Infinite attempts if max_attempts is set to '0'. `lease_timeout`
             violations are included as attempts
         requested_partitions:

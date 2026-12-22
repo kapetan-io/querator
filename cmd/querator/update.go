@@ -32,7 +32,7 @@ func init() {
 	UpdateCommand.Flags().StringVar(&flags.ExpireTimeoutUpdate, "expire-timeout",
 		"", "Item expiration timeout (e.g., '24h', '168h')")
 	UpdateCommand.Flags().Int32Var(&flags.MaxAttemptsUpdate, "max-attempts",
-		0, "Maximum retry attempts (0 for unlimited)")
+		0, "Maximum lease attempts (0 for unlimited)")
 	UpdateCommand.Flags().StringVar(&flags.DeadQueueUpdate, "dead-queue",
 		"", "Dead letter queue name (\"\" to remove)")
 	UpdateCommand.Flags().StringVar(&flags.ReferenceUpdate, "reference",

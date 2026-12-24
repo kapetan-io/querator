@@ -83,7 +83,7 @@ func (b *BadgerPartition) Produce(_ context.Context, batch types.ProduceBatch, n
 			if item.SourceID != nil {
 				_, err := txn.Get([]byte("source:" + string(item.SourceID)))
 				if err == nil {
-					pending = append(pending, producedWrites{request: r})
+					pending = append(pending, producedWrites{request: r, duplicate: item})
 					continue
 				}
 				if !errors.Is(err, badger.ErrKeyNotFound) {
@@ -94,10 +94,6 @@ func (b *BadgerPartition) Produce(_ context.Context, batch types.ProduceBatch, n
 			b.uid = b.uid.Next()
 			item.ID = []byte(b.uid.String())
 			item.CreatedAt = now
-
-			if item.EnqueueAt.Before(now.Add(time.Millisecond * 100)) {
-				item.EnqueueAt = clock.Time{}
-			}
 
 			var buf bytes.Buffer
 			if err := gob.NewEncoder(&buf).Encode(item); err != nil {
@@ -129,12 +125,21 @@ func (b *BadgerPartition) Produce(_ context.Context, batch types.ProduceBatch, n
 			}
 		}
 	}
-	return txn.Commit()
+	if err := txn.Commit(); err != nil {
+		return err
+	}
+	for _, produced := range pending {
+		if produced.duplicate != nil {
+			produced.request.SkipDuplicate(produced.duplicate)
+		}
+	}
+	return nil
 }
 
 type producedWrites struct {
-	request *types.ProduceRequest
-	writes  []badgerWrite
+	request   *types.ProduceRequest
+	duplicate *types.Item
+	writes    []badgerWrite
 }
 
 func commitProducedInNewTransaction(db *badger.DB, pending []producedWrites) error {
@@ -150,6 +155,9 @@ func commitProducedInNewTransaction(db *badger.DB, pending []producedWrites) err
 	}
 	for _, produced := range pending {
 		produced.request.Stored++
+		if produced.duplicate != nil {
+			produced.request.SkipDuplicate(produced.duplicate)
+		}
 	}
 	return nil
 }
@@ -583,18 +591,18 @@ func (b *BadgerPartition) ListScheduled(ctx context.Context, items *[]*types.Ite
 	})
 }
 
-func (b *BadgerPartition) Add(_ context.Context, items []*types.Item, now clock.Time) error {
+func (b *BadgerPartition) Add(_ context.Context, items []*types.Item, now clock.Time) (types.CountDelta, error) {
 	db, err := b.getDB()
 	if err != nil {
-		return err
+		return types.CountDelta{}, err
 	}
 
 	if len(items) == 0 {
-		return reply.NewInvalidOption("items is invalid; cannot be empty")
+		return types.CountDelta{}, reply.NewInvalidOption("items is invalid; cannot be empty")
 	}
 
-	return db.Update(func(txn *badger.Txn) error {
-
+	var delta types.CountDelta
+	err = db.Update(func(txn *badger.Txn) error {
 		for _, item := range items {
 			if item.SourceID != nil {
 				sourceKey := []byte("source:" + string(item.SourceID))
@@ -629,9 +637,14 @@ func (b *BadgerPartition) Add(_ context.Context, items []*types.Item, now clock.
 					return errors.Errorf("setting SourceID index: %w", err)
 				}
 			}
+			delta = delta.Add(item.CountDelta(1))
 		}
 		return nil
 	})
+	if err != nil {
+		return types.CountDelta{}, err
+	}
+	return delta, nil
 }
 
 func (b *BadgerPartition) FindSourceIDs(_ context.Context, sourceIDs []types.ItemID, found *[]types.ItemID) error {
@@ -933,9 +946,9 @@ type badgerWrite struct {
 }
 
 type actionWriteSet struct {
-	writes   []badgerWrite
-	unLeased int
-	expired  int
+	writes  []badgerWrite
+	delta   types.CountDelta
+	expired int
 }
 
 func (b *BadgerPartition) TakeAction(_ context.Context, batch types.LifeCycleBatch,
@@ -997,8 +1010,8 @@ func commitActions(txn *badger.Txn, pending []actionWriteSet, state *types.Parti
 		return err
 	}
 	for _, action := range pending {
-		state.UnLeased += action.unLeased
 		state.LeasesExpired(action.expired)
+		action.delta.Apply(state)
 	}
 	return nil
 }
@@ -1047,11 +1060,25 @@ func (b *BadgerPartition) actionWrites(txn *badger.Txn, a types.Action) (actionW
 		}}, nil
 
 	case types.ActionDeleteItem:
-		var writes []badgerWrite
-		if a.Item.SourceID != nil {
-			writes = append(writes, badgerWrite{key: []byte("source:" + string(a.Item.SourceID)), delete: true})
+		item, err := getItem(txn, a.Item.ID)
+		if err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				var writes []badgerWrite
+				if a.Item.SourceID != nil {
+					writes = append(writes, badgerWrite{key: []byte("source:" + string(a.Item.SourceID)), delete: true})
+				}
+				return actionWriteSet{writes: writes}, nil
+			}
+			return actionWriteSet{}, err
 		}
-		return actionWriteSet{writes: append(writes, badgerWrite{key: a.Item.ID, delete: true})}, nil
+		set := actionWriteSet{
+			writes: []badgerWrite{{key: a.Item.ID, delete: true}},
+			delta:  item.CountDelta(-1),
+		}
+		if item.SourceID != nil {
+			set.writes = append(set.writes, badgerWrite{key: []byte("source:" + string(item.SourceID)), delete: true})
+		}
+		return set, nil
 
 	case types.ActionQueueScheduledItem:
 		item, err := getItem(txn, a.Item.ID)
@@ -1079,10 +1106,13 @@ func (b *BadgerPartition) actionWrites(txn *badger.Txn, a types.Action) (actionW
 			return actionWriteSet{}, err
 		}
 		b.lowerLeasePivot(item.ID)
-		return actionWriteSet{unLeased: 1, writes: []badgerWrite{
-			{key: item.ID, value: buf.Bytes()},
-			{key: a.Item.ID, delete: true},
-		}}, nil
+		return actionWriteSet{
+			delta: types.ScheduledToUnleased(),
+			writes: []badgerWrite{
+				{key: item.ID, value: buf.Bytes()},
+				{key: a.Item.ID, delete: true},
+			},
+		}, nil
 
 	default:
 		assert.Unreachable(fmt.Sprintf("undefined action kind '0x%X'", int(a.Action)))

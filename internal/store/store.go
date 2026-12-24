@@ -94,7 +94,7 @@ type Partition interface {
 
 	ListScheduled(ctx context.Context, items *[]*types.Item, opts types.ListOptions) error
 
-	Add(ctx context.Context, items []*types.Item, now clock.Time) error
+	Add(ctx context.Context, items []*types.Item, now clock.Time) (types.CountDelta, error)
 
 	FindSourceIDs(ctx context.Context, sourceIDs []types.ItemID, found *[]types.ItemID) error
 

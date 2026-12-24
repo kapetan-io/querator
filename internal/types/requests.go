@@ -29,15 +29,20 @@ type LeaseRequest struct {
 }
 
 type ProduceRequest struct {
-	RequestTimeout    clock.Duration
-	Context           context.Context
-	Items             []*Item
-	RequestDeadline   clock.Time
-	ReadyCh           chan struct{}
-	Err               error
-	Assigned          bool
-	DeadLetterHandOff bool
-	Stored            int
+	RequestTimeout      clock.Duration
+	Context             context.Context
+	Items               []*Item
+	RequestDeadline     clock.Time
+	ReadyCh             chan struct{}
+	Err                 error
+	Assigned            bool
+	DeadLetterHandOff   bool
+	Stored              int
+	DuplicateAdjustment CountDelta
+}
+
+func (r *ProduceRequest) SkipDuplicate(item *Item) {
+	r.DuplicateAdjustment = r.DuplicateAdjustment.Add(item.CountDelta(-1))
 }
 
 type CompleteRequest struct {

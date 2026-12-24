@@ -13,6 +13,7 @@ import (
 )
 
 const immediateRetryWindow = 100 * time.Millisecond
+const immediateProduceWindow = 100 * time.Millisecond
 
 func (l *Logical) assignToPartitions(state *QueueState) {
 	for _, req := range state.LifeCycles.Requests {
@@ -47,8 +48,7 @@ func (l *Logical) notifyScheduled(p *Partition) bool {
 		return false
 	}
 
-	now := l.conf.Clock.Now().UTC()
-	return earliestScheduled.After(now) && p.Lifecycle.RunScheduledBy(earliestScheduled)
+	return p.Lifecycle.RunScheduledBy(earliestScheduled)
 }
 
 func (l *Logical) notifyScheduledRetry(p *Partition) bool {
@@ -91,15 +91,24 @@ func (l *Logical) assignProduceRequests(state *QueueState) {
 	load := state.load
 	for _, req := range state.Producers.Requests {
 		now := l.conf.Clock.Now().UTC()
+		allScheduled := true
 		for _, item := range req.Items {
 			start := now
 			if item.EnqueueAt.After(now) {
 				start = item.EnqueueAt
 			}
 			item.ExpireDeadline = start.Add(l.conf.ExpireTimeout)
+			if item.EnqueueAt.Before(now.Add(immediateProduceWindow)) {
+				item.EnqueueAt = time.Time{}
+				allScheduled = false
+			}
 		}
 
-		info, ok := placement.ProduceInto(load.queue, load.unleased, load.failing)
+		partitionLoad := load.available
+		if allScheduled {
+			partitionLoad = load.scheduled
+		}
+		info, ok := placement.ProduceInto(load.queue, partitionLoad, load.failing)
 		if !ok {
 			l.log.Warn("no healthy partitions, produce request not assigned",
 				"num_items", len(req.Items))
@@ -120,7 +129,7 @@ func (l *Logical) assignLeaseRequests(state *QueueState) {
 		if req == nil {
 			continue
 		}
-		info, ok := placement.LeaseFrom(load.queue, load.unleased, load.failing)
+		info, ok := placement.LeaseFrom(load.queue, load.available, load.failing)
 		if !ok {
 			l.log.Warn("no healthy partitions, lease request not assigned",
 				"client_id", req.ClientID,
@@ -143,8 +152,13 @@ type queueLoad struct {
 	partitions map[int]*Partition
 }
 
-func (q queueLoad) unleased(info types.PartitionInfo) int {
-	return q.partitions[info.PartitionNum].State.UnLeased
+func (q queueLoad) available(info types.PartitionInfo) int {
+	partition := q.partitions[info.PartitionNum]
+	return max(0, partition.State.UnLeased-partition.LeaseRequests.TotalRequested)
+}
+
+func (q queueLoad) scheduled(info types.PartitionInfo) int {
+	return q.partitions[info.PartitionNum].State.Scheduled
 }
 
 func (q queueLoad) failing(info types.PartitionInfo) bool {
@@ -259,9 +273,9 @@ func (l *Logical) finalizeRequests(state *QueueState) {
 	}
 }
 
-func (l *Logical) storeProduce(ctx context.Context, p *Partition, batch types.ProduceBatch) bool {
+func (l *Logical) storeProduce(ctx context.Context, p *Partition, batch types.ProduceBatch) (stored, failed bool) {
 	if len(batch.Requests) == 0 {
-		return false
+		return false, false
 	}
 	if err := p.Store.Produce(ctx, batch, l.conf.Clock.Now().UTC()); err != nil {
 		l.log.Error("while calling store.Partition.Produce()",
@@ -269,23 +283,23 @@ func (l *Logical) storeProduce(ctx context.Context, p *Partition, batch types.Pr
 			"queueName", l.conf.Name,
 			"error", err)
 
-		var unstored, stored int
+		var numStored int
 		for _, req := range batch.Requests {
-			unstored += len(req.Items) - req.Stored
-			stored += req.Stored
+			numStored += req.Stored
+			if req.Stored > 0 {
+				req.DuplicateAdjustment.Apply(&p.State)
+			}
 			req.Err = ErrInternalRetry
-		}
-		p.State.UnLeased -= unstored
-		return stored != 0
-	}
-	for _, req := range batch.Requests {
-		for _, item := range req.Items {
-			if !item.EnqueueAt.IsZero() {
-				p.State.Scheduled++
+			for _, item := range req.Items[min(req.Stored, len(req.Items)):] {
+				item.CountDelta(-1).Apply(&p.State)
 			}
 		}
+		return numStored != 0, true
 	}
-	return true
+	for _, req := range batch.Requests {
+		req.DuplicateAdjustment.Apply(&p.State)
+	}
+	return true, false
 }
 
 type heldHandOff struct {
@@ -297,7 +311,11 @@ type heldHandOff struct {
 func (h heldHandOff) restore(p *Partition) {
 	sent := h.request.Items
 	h.request.Items = h.items
-	p.State.UnLeased -= len(h.held)
+	for _, item := range h.items {
+		if _, ok := h.held[string(item.SourceID)]; ok {
+			item.CountDelta(-1).Apply(&p.State)
+		}
+	}
 	if h.request.Err == nil {
 		return
 	}
@@ -318,7 +336,7 @@ func (h heldHandOff) restore(p *Partition) {
 }
 
 func (l *Logical) storeHandOffs(ctx context.Context, state *QueueState, p *Partition,
-	handOffs types.ProduceBatch) bool {
+	handOffs types.ProduceBatch) (stored, failed bool) {
 	var draining []*Partition
 	for _, other := range state.Partitions {
 		if other != p && other.Info.Draining {
@@ -350,7 +368,9 @@ func (l *Logical) storeHandOffs(ctx context.Context, state *QueueState, p *Parti
 		}
 		if err != nil {
 			req.Err = ErrInternalRetry
-			p.State.UnLeased -= len(req.Items)
+			for _, item := range req.Items {
+				item.CountDelta(-1).Apply(&p.State)
+			}
 			continue
 		}
 		if len(found) == 0 {
@@ -372,11 +392,11 @@ func (l *Logical) storeHandOffs(ctx context.Context, state *QueueState, p *Parti
 		}
 	}
 
-	stored := l.storeProduce(ctx, p, sending)
+	stored, failed = l.storeProduce(ctx, p, sending)
 	for _, h := range restoring {
 		h.restore(p)
 	}
-	return stored
+	return stored, failed
 }
 
 func (l *Logical) applyToPartitions(state *QueueState) {
@@ -391,11 +411,15 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 			if len(handOffs.Requests) != 0 {
 				clients = p.ProduceRequests.ClientProduces()
 			}
-			stored := l.storeProduce(ctx, p, clients)
-			if l.storeHandOffs(ctx, state, p, handOffs) {
-				stored = true
+			stored, failed := l.storeProduce(ctx, p, clients)
+			handOffStored, handOffFailed := l.storeHandOffs(ctx, state, p, handOffs)
+			shouldUpdateLifecycle := stored || handOffStored
+			if failed || handOffFailed {
+				before := p.State
+				l.refreshCounts(state, p)
+				shouldUpdateLifecycle = shouldUpdateLifecycle || (p.State != before) || (p.State.Failures != 0)
 			}
-			if stored {
+			if shouldUpdateLifecycle {
 				p.State.MostRecentDeadline = l.conf.Clock.Now().UTC().Add(l.conf.ExpireTimeout)
 				if l.notifyScheduled(p) {
 					scheduledUpdated = true
@@ -409,15 +433,15 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 		if len(p.LeaseRequests.Requests) != 0 {
 			now := l.conf.Clock.Now().UTC()
 			leaseDeadline := now.Add(l.conf.LeaseTimeout)
-			if err := p.Store.Lease(ctx, p.LeaseRequests, store.LeaseOptions{
+			leaseErr := p.Store.Lease(ctx, p.LeaseRequests, store.LeaseOptions{
 				LeaseDeadline: leaseDeadline,
 				Now:           now,
-			}); err != nil {
-				l.log.Error("while calling store.Partition.Lease()",
-					"partition", p.Info.PartitionNum,
-					"error", err)
+			})
+			p.LeaseRequests.CountDelta().Apply(&p.State)
+			if leaseErr != nil {
+				l.log.Error("while calling store.Partition.Lease()", "partition", p.Info.PartitionNum, "error", leaseErr)
+				l.refreshCounts(state, p)
 			}
-			p.SettleLeases()
 			p.State.MostRecentDeadline = leaseDeadline
 
 			if p.Lifecycle.RunLifecycleBy(leaseDeadline) {
@@ -436,7 +460,7 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 		}
 
 		err := p.Store.Complete(ctx, p.CompleteRequests)
-		p.State.NumLeased = max(0, p.State.NumLeased-p.CompleteRequests.Completed())
+		p.CompleteRequests.CountDelta().Apply(&p.State)
 		if err != nil {
 			l.log.Error("while calling store.Partition.Complete()",
 				"partition", p.Info.PartitionNum,
@@ -449,9 +473,8 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 		}
 
 		err = p.Store.Retry(ctx, p.RetryRequests)
-		p.State.NumLeased = max(0, p.State.NumLeased-p.RetryRequests.Retried())
-		p.State.UnLeased += p.RetryRequests.UnLeased()
-		p.State.Scheduled += p.RetryRequests.Scheduled()
+		retryDelta := p.RetryRequests.CountDelta()
+		retryDelta.Apply(&p.State)
 		immediate := l.conf.Clock.Now().UTC().Add(immediateRetryWindow)
 		for _, req := range p.RetryRequests.Requests {
 			for _, item := range req.Items {
@@ -470,7 +493,7 @@ func (l *Logical) applyToPartitions(state *QueueState) {
 				req.Err = ErrInternalRetry
 			}
 		} else {
-			if p.RetryRequests.UnLeased() > 0 && p.Lifecycle.RunLifecycleBy(l.conf.Clock.Now().UTC()) {
+			if retryDelta.UnLeased > 0 && p.Lifecycle.RunLifecycleBy(l.conf.Clock.Now().UTC()) {
 				lifecycleUpdated = true
 			}
 			if l.notifyScheduledRetry(p) {

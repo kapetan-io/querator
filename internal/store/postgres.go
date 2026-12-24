@@ -790,15 +790,11 @@ func (p *PostgresPartition) Produce(ctx context.Context, batch types.ProduceBatc
 	pgxBatch := &pgx.Batch{}
 
 	p.mu.Lock()
-	for i := range batch.Requests {
-		for _, item := range batch.Requests[i].Items {
+	for _, req := range batch.Requests {
+		for _, item := range req.Items {
 			p.uid = p.uid.Next()
 			item.ID = []byte(p.uid.String())
 			item.CreatedAt = now
-
-			if item.EnqueueAt.Before(now.Add(time.Millisecond * 100)) {
-				item.EnqueueAt = time.Time{}
-			}
 
 			item.ExpireDeadline = timeToMicroseconds(item.ExpireDeadline)
 			item.CreatedAt = timeToMicroseconds(item.CreatedAt)
@@ -830,7 +826,7 @@ func (p *PostgresPartition) Produce(ctx context.Context, batch types.ProduceBatc
 					) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
 			}
 
-			pgxBatch.Queue(query,
+			insert := pgxBatch.Queue(query,
 				string(item.ID),
 				sourceID,
 				item.IsLeased,
@@ -845,6 +841,14 @@ func (p *PostgresPartition) Produce(ctx context.Context, batch types.ProduceBatc
 				item.Kind,
 				item.Payload,
 			)
+			if item.SourceID != nil {
+				insert.Exec(func(tag pgconn.CommandTag) error {
+					if tag.RowsAffected() == 0 {
+						req.SkipDuplicate(item)
+					}
+					return nil
+				})
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -1347,21 +1351,22 @@ func (p *PostgresPartition) ListScheduled(ctx context.Context, items *[]*types.I
 	return ctx.Err()
 }
 
-func (p *PostgresPartition) Add(ctx context.Context, items []*types.Item, now clock.Time) error {
+func (p *PostgresPartition) Add(ctx context.Context, items []*types.Item, now clock.Time) (types.CountDelta, error) {
 	if len(items) == 0 {
-		return reply.NewInvalidOption("items is invalid; cannot be empty")
+		return types.CountDelta{}, reply.NewInvalidOption("items is invalid; cannot be empty")
 	}
 
 	pool, err := p.conf.getOrCreatePool(ctx)
 	if err != nil {
-		return err
+		return types.CountDelta{}, err
 	}
 
 	if err := p.ensureTable(ctx, pool); err != nil {
-		return err
+		return types.CountDelta{}, err
 	}
 
 	pgxBatch := &pgx.Batch{}
+	var delta types.CountDelta
 
 	p.mu.Lock()
 	for _, item := range items {
@@ -1413,14 +1418,17 @@ func (p *PostgresPartition) Add(ctx context.Context, items []*types.Item, now cl
 			item.Encoding,
 			item.Kind,
 			item.Payload,
-		)
+		).Exec(func(tag pgconn.CommandTag) error {
+			delta = delta.Add(item.CountDelta(int(tag.RowsAffected())))
+			return nil
+		})
 	}
 	p.mu.Unlock()
 
 	if err := pool.SendBatch(ctx, pgxBatch).Close(); err != nil {
-		return errors.Errorf("insert items: %w", err)
+		return types.CountDelta{}, errors.Errorf("insert items: %w", err)
 	}
-	return nil
+	return delta, nil
 }
 
 func (p *PostgresPartition) FindSourceIDs(ctx context.Context, sourceIDs []types.ItemID, found *[]types.ItemID) error {
@@ -1539,10 +1547,10 @@ func (p *PostgresPartition) Stats(ctx context.Context, stats *types.PartitionSta
 
 	query := `
 		SELECT
-			COUNT(*) FILTER (WHERE enqueue_at IS NULL OR enqueue_at <= $1) as total,
-			COUNT(*) FILTER (WHERE is_leased = true AND (enqueue_at IS NULL OR enqueue_at <= $1)) as num_leased,
+			COUNT(*) FILTER (WHERE enqueue_at IS NULL) as total,
+			COUNT(*) FILTER (WHERE is_leased = true AND enqueue_at IS NULL) as num_leased,
 			COUNT(*) FILTER (WHERE enqueue_at IS NOT NULL) as scheduled,
-			COALESCE(AVG(EXTRACT(EPOCH FROM ($1 - created_at))) FILTER (WHERE enqueue_at IS NULL OR enqueue_at <= $1), 0) as avg_age_seconds,
+			COALESCE(AVG(EXTRACT(EPOCH FROM ($1 - created_at))) FILTER (WHERE enqueue_at IS NULL), 0) as avg_age_seconds,
 			COALESCE(AVG(EXTRACT(EPOCH FROM (lease_deadline - $1))) FILTER (WHERE is_leased = true), 0) as avg_leased_age_seconds
 		FROM ` + p.tableName()
 
@@ -1758,6 +1766,7 @@ func (p *PostgresPartition) TakeAction(ctx context.Context, batch types.LifeCycl
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var expired int
+	var delta types.CountDelta
 	p.mu.Lock()
 	for i := range batch.Requests {
 		for _, action := range batch.Requests[i].Actions {
@@ -1825,25 +1834,29 @@ func (p *PostgresPartition) TakeAction(ctx context.Context, batch types.LifeCycl
 				}
 				expired++
 
-			case types.ActionItemExpired, types.ActionItemMaxAttempts:
-				_, err = tx.Exec(ctx, `DELETE FROM `+p.tableName()+` WHERE id = $1`, action.Item.ID)
-				if err != nil {
-					p.mu.Unlock()
-					return errors.Errorf("delete dead item: %w", err)
+			case types.ActionItemExpired, types.ActionItemMaxAttempts, types.ActionDeleteItem:
+				var deleted types.Item
+				var enqueueAt sql.NullTime
+				err = tx.QueryRow(ctx, `DELETE FROM `+p.tableName()+
+					` WHERE id = $1 RETURNING is_leased, enqueue_at`, action.Item.ID).Scan(&deleted.IsLeased, &enqueueAt)
+				if errors.Is(err, pgx.ErrNoRows) {
+					continue
 				}
-
-			case types.ActionDeleteItem:
-				_, err = tx.Exec(ctx, `DELETE FROM `+p.tableName()+` WHERE id = $1`, action.Item.ID)
 				if err != nil {
 					p.mu.Unlock()
 					return errors.Errorf("delete item: %w", err)
 				}
+				deleted.EnqueueAt = enqueueAt.Time
+				delta = delta.Add(deleted.CountDelta(-1))
 
 			case types.ActionQueueScheduledItem:
-				_, err = tx.Exec(ctx, `UPDATE `+p.tableName()+` SET enqueue_at = NULL WHERE id = $1`, action.Item.ID)
+				tag, err := tx.Exec(ctx, `UPDATE `+p.tableName()+` SET enqueue_at = NULL WHERE id = $1 AND enqueue_at IS NOT NULL`, action.Item.ID)
 				if err != nil {
 					p.mu.Unlock()
 					return errors.Errorf("queue scheduled item: %w", err)
+				}
+				if tag.RowsAffected() == 1 {
+					delta = delta.Add(types.ScheduledToUnleased())
 				}
 
 			default:
@@ -1857,6 +1870,7 @@ func (p *PostgresPartition) TakeAction(ctx context.Context, batch types.LifeCycl
 		return errors.Errorf("commit transaction: %w", err)
 	}
 	state.LeasesExpired(expired)
+	delta.Apply(state)
 	return nil
 }
 

@@ -757,10 +757,6 @@ func (p *MongoPartition) Produce(ctx context.Context, batch types.ProduceBatch, 
 			item.ID = []byte(p.nextID())
 			item.CreatedAt = now
 
-			if item.EnqueueAt.Before(now.Add(time.Millisecond * 100)) {
-				item.EnqueueAt = clock.Time{}
-			}
-
 			item.ExpireDeadline = normMicros(item.ExpireDeadline)
 			item.CreatedAt = normMicros(item.CreatedAt)
 			if !item.LeaseDeadline.IsZero() {
@@ -792,30 +788,36 @@ func (p *MongoPartition) Produce(ctx context.Context, batch types.ProduceBatch, 
 		}
 	}
 
-	if len(docs) == 0 {
-		return nil
+	if len(docs) != 0 {
+		_, err = coll.InsertMany(ctx, docs, options.InsertMany().SetOrdered(true))
 	}
-
-	_, err = coll.InsertMany(ctx, docs, options.InsertMany().SetOrdered(true))
-	if err == nil {
-		return nil
-	}
-	var bulk mongo.BulkWriteException
-	if errors.As(err, &bulk) && len(bulk.WriteErrors) != 0 {
-		failed := bulk.WriteErrors[0].Index
-		for _, e := range bulk.WriteErrors {
-			failed = min(failed, e.Index)
+	limit := len(docs)
+	if err != nil {
+		var bulk mongo.BulkWriteException
+		if !errors.As(err, &bulk) || len(bulk.WriteErrors) == 0 {
+			return errors.Errorf("failed to insert items: %w", err)
 		}
-		for i, r := range batch.Requests {
-			for _, doc := range placed[i] {
-				if doc >= failed {
-					break
-				}
-				r.Stored++
+		for _, failure := range bulk.WriteErrors {
+			limit = min(limit, failure.Index)
+		}
+	}
+	for i, req := range batch.Requests {
+		for j, index := range placed[i] {
+			if index >= limit {
+				break
+			}
+			if index < 0 {
+				req.SkipDuplicate(req.Items[j])
+			}
+			if err != nil {
+				req.Stored++
 			}
 		}
 	}
-	return errors.Errorf("failed to insert items: %w", err)
+	if err != nil {
+		return errors.Errorf("failed to insert items: %w", err)
+	}
+	return nil
 }
 
 func (p *MongoPartition) sourceIDExists(ctx context.Context, coll *mongo.Collection, sourceID string) (bool, error) {
@@ -1152,22 +1154,23 @@ func (p *MongoPartition) appendItems(ctx context.Context, cur *mongo.Cursor, ite
 	return cur.Err()
 }
 
-func (p *MongoPartition) Add(ctx context.Context, items []*types.Item, now clock.Time) error {
+func (p *MongoPartition) Add(ctx context.Context, items []*types.Item, now clock.Time) (types.CountDelta, error) {
 	if len(items) == 0 {
-		return reply.NewInvalidOption("items is invalid; cannot be empty")
+		return types.CountDelta{}, reply.NewInvalidOption("items is invalid; cannot be empty")
 	}
 
 	client, err := p.conf.getOrCreateClient(ctx)
 	if err != nil {
-		return err
+		return types.CountDelta{}, err
 	}
 
 	if err := p.ensureCollection(ctx, client); err != nil {
-		return err
+		return types.CountDelta{}, err
 	}
 
 	coll := p.collection(client)
 	var docs []interface{}
+	var delta types.CountDelta
 	seen := make(map[string]struct{})
 
 	for _, item := range items {
@@ -1184,14 +1187,14 @@ func (p *MongoPartition) Add(ctx context.Context, items []*types.Item, now clock
 		}
 
 		if item.SourceID != nil {
-			sid := string(item.SourceID)
-			if _, ok := seen[sid]; ok {
+			sourceID := string(item.SourceID)
+			if _, ok := seen[sourceID]; ok {
 				continue
 			}
-			seen[sid] = struct{}{}
-			exists, err := p.sourceIDExists(ctx, coll, sid)
+			seen[sourceID] = struct{}{}
+			exists, err := p.sourceIDExists(ctx, coll, sourceID)
 			if err != nil {
-				return err
+				return types.CountDelta{}, err
 			}
 			if exists {
 				continue
@@ -1199,16 +1202,17 @@ func (p *MongoPartition) Add(ctx context.Context, items []*types.Item, now clock
 		}
 
 		docs = append(docs, itemToDoc(string(item.ID), item))
+		delta = delta.Add(item.CountDelta(1))
 	}
 
 	if len(docs) == 0 {
-		return nil
+		return delta, nil
 	}
 
 	if _, err := coll.InsertMany(ctx, docs, options.InsertMany().SetOrdered(false)); err != nil {
-		return errors.Errorf("failed to insert items: %w", err)
+		return types.CountDelta{}, errors.Errorf("failed to insert items: %w", err)
 	}
-	return nil
+	return delta, nil
 }
 
 func (p *MongoPartition) FindSourceIDs(ctx context.Context, sourceIDs []types.ItemID, found *[]types.ItemID) error {
@@ -1323,10 +1327,7 @@ func (p *MongoPartition) Stats(ctx context.Context, stats *types.PartitionStats,
 	}
 
 	nowMicros := toMicros(now)
-	active := bson.M{"$or": bson.A{
-		bson.M{"$eq": bson.A{bson.M{"$type": "$enqueue_at"}, "missing"}},
-		bson.M{"$lte": bson.A{"$enqueue_at", nowMicros}},
-	}}
+	active := bson.M{"$eq": bson.A{bson.M{"$type": "$enqueue_at"}, "missing"}}
 	scheduled := bson.M{"$ne": bson.A{bson.M{"$type": "$enqueue_at"}, "missing"}}
 	leased := bson.M{"$eq": bson.A{"$is_leased", true}}
 
@@ -1533,20 +1534,27 @@ func (p *MongoPartition) TakeAction(ctx context.Context, batch types.LifeCycleBa
 				}
 				state.LeasesExpired(1)
 
-			case types.ActionItemExpired, types.ActionItemMaxAttempts:
-				if _, err := coll.DeleteOne(ctx, bson.M{"_id": string(action.Item.ID)}); err != nil {
-					return errors.Errorf("delete dead item: %w", err)
+			case types.ActionItemExpired, types.ActionItemMaxAttempts, types.ActionDeleteItem:
+				var doc mongoItem
+				err := coll.FindOneAndDelete(ctx, bson.M{"_id": string(action.Item.ID)}).Decode(&doc)
+				if errors.Is(err, mongo.ErrNoDocuments) {
+					continue
 				}
-
-			case types.ActionDeleteItem:
-				if _, err := coll.DeleteOne(ctx, bson.M{"_id": string(action.Item.ID)}); err != nil {
+				if err != nil {
 					return errors.Errorf("delete item: %w", err)
 				}
+				item := doc.toItem()
+				item.CountDelta(-1).Apply(state)
 
 			case types.ActionQueueScheduledItem:
-				if _, err := coll.UpdateOne(ctx, bson.M{"_id": string(action.Item.ID)},
-					bson.M{"$unset": bson.M{"enqueue_at": ""}}); err != nil {
+				res, err := coll.UpdateOne(ctx, bson.M{"_id": string(action.Item.ID),
+					"enqueue_at": bson.M{"$exists": true}},
+					bson.M{"$unset": bson.M{"enqueue_at": ""}})
+				if err != nil {
 					return errors.Errorf("queue scheduled item: %w", err)
+				}
+				if res.MatchedCount == 1 {
+					types.ScheduledToUnleased().Apply(state)
 				}
 
 			default:

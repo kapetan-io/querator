@@ -1128,11 +1128,16 @@ func testRebalance(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 		require.Error(t, rebalanced)
 		fault.holdClear.Store(nil)
 
-		// Nothing is left to change, and the queue is told what the first call saved
+		// The first rebalance saved the new partition layout. The second call delivers
+		// that layout to the queue without creating any more partitions.
 		assert.Equal(t, rebalanceCounts{}, rebalance(t, ctx, c))
-		listed := listedPartitions(t, ctx, c, queueName)
-		assert.Equal(t, []int32{0}, drainingOn(listed, conf.PartitionStorage[0].Name))
-		assert.Equal(t, []int32{1}, availableOn(listed, extraBackend))
+		// The clear also reconciled partition 0's counts to zero. Wait for the lifecycle
+		// to remove the empty draining partition, leaving partition 1 on the new backend.
+		require.Eventually(t, func() bool {
+			listed := listedPartitions(t, ctx, c, queueName)
+			return len(listed) == 1 && listed[0].Partition == 1 &&
+				listed[0].StorageName == extraBackend && listed[0].State == "available"
+		}, 10*clock.Second, 50*clock.Millisecond)
 
 		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
 			QueueName:      queueName,

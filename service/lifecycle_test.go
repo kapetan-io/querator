@@ -1794,6 +1794,64 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 			require.Len(t, list.Items, 1)
 			assert.Equal(t, "item-00000", list.Items[0].Reference)
 		})
+
+		t.Run("ProduceAfterRestartStaysBehindWaitingItems", func(t *testing.T) {
+			// checks that FIFO order survives daemon restarts
+			now := clock.NewProvider()
+			now.Freeze(clock.Now())
+			defer now.UnFreeze()
+
+			conf := setup()
+			defer tearDown()
+
+			queueName := random.String("queue-", 10)
+			const restarts = 10
+
+			// Starts a daemon against persistent storage (conf), with a frozen clock, and creates a one-partition queue.
+			d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: conf, Clock: now})
+			stopped := false
+			defer func() {
+				if !stopped {
+					d.Shutdown(t)
+				}
+			}()
+			c, ctx := d.MustClient(), d.Context()
+			createOnePartitionQueue(t, ctx, c, queueName)
+
+			produce := func(ref string) {
+				require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+					QueueName:      queueName,
+					RequestTimeout: "5s",
+					Items:          []*pb.QueueProduceItem{{Reference: ref, Bytes: []byte("x")}},
+				}))
+			}
+
+			// produce items, each time shut the daemon down, and start a fresh daemon on the same storage.
+			// Nothing is leased meanwhile, so all items sit waiting in the queue across the restarts.
+			for i := 0; i < restarts; i++ {
+				produce(fmt.Sprintf("item-%02d", i))
+				d.Shutdown(t)
+				stopped = true
+				d = newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: conf, Clock: now})
+				stopped = false
+				c, ctx = d.MustClient(), d.Context()
+			}
+			// After the final restart, produce one more item, item-10
+			produce(fmt.Sprintf("item-%02d", restarts))
+
+			// leases all items in one batch and assert the lease returns them in exact produce order
+			var lease pb.QueueLeaseResponse
+			require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+				ClientId:       random.String("client-", 10),
+				RequestTimeout: "5s",
+				QueueName:      queueName,
+				BatchSize:      restarts + 1,
+			}, &lease))
+			require.Len(t, lease.Items, restarts+1)
+			for i, item := range lease.Items {
+				assert.Equal(t, fmt.Sprintf("item-%02d", i), item.Reference)
+			}
+		})
 	}
 }
 

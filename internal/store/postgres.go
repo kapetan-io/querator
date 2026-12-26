@@ -685,8 +685,32 @@ func (p *PostgresPartition) ensureTable(_ context.Context, pool *pgxpool.Pool) e
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		p.tableErr = p.createTableAndIndexes(bgCtx, pool)
+		if p.tableErr == nil {
+			p.tableErr = p.seedUID(bgCtx, pool)
+		}
 	})
 	return p.tableErr
+}
+
+func (p *PostgresPartition) seedUID(ctx context.Context, pool *pgxpool.Pool) error {
+	var maxID string
+	err := pool.QueryRow(ctx, `SELECT COALESCE(MAX(id), '') FROM `+p.tableName()).Scan(&maxID)
+	if err != nil {
+		return errors.Errorf("finding largest item id: %w", err)
+	}
+	if maxID == "" {
+		return nil
+	}
+	id, err := ksuid.Parse(maxID)
+	if err != nil {
+		return errors.Errorf("parsing largest item id '%s': %w", maxID, err)
+	}
+	p.mu.Lock()
+	if ksuid.Compare(id, p.uid) > 0 {
+		p.uid = id
+	}
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *PostgresPartition) createTableAndIndexes(ctx context.Context, pool *pgxpool.Pool) error {

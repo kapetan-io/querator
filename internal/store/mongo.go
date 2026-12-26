@@ -682,8 +682,35 @@ func (p *MongoPartition) ensureCollection(_ context.Context, client *mongo.Clien
 	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	p.initErr = p.createIndexes(bgCtx, client)
+	if p.initErr == nil {
+		p.initErr = p.seedUID(bgCtx, client)
+	}
 	p.initDone = true
 	return p.initErr
+}
+
+func (p *MongoPartition) seedUID(ctx context.Context, client *mongo.Client) error {
+	var doc struct {
+		ID string `bson:"_id"`
+	}
+	err := p.collection(client).FindOne(ctx, bson.M{},
+		options.FindOne().SetSort(bson.D{{Key: "_id", Value: -1}})).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil
+	}
+	if err != nil {
+		return errors.Errorf("finding largest item id: %w", err)
+	}
+	id, err := ksuid.Parse(doc.ID)
+	if err != nil {
+		return errors.Errorf("parsing largest item id '%s': %w", doc.ID, err)
+	}
+	p.mu.Lock()
+	if ksuid.Compare(id, p.uid) > 0 {
+		p.uid = id
+	}
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *MongoPartition) resetCollectionGuard() {

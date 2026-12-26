@@ -244,9 +244,11 @@ func testLeaseCounts(t *testing.T, setup NewStorageFunc, tearDown func()) {
 			return nil
 		}))
 
-		// PostgreSQL and MongoDB do not add a scheduled item to the unleased count when it comes
-		// due (ENG-774), so the queue expects to lease nothing while storage leases the due item.
-		// The leased count must follow storage, or the complete takes it below zero.
+		// Storage has returned the scheduled retry to the queue. Wait for the logical
+		// partition's unleased count to reflect that transition before leasing it again.
+		require.Eventually(t, func() bool {
+			return partitionLeaseCounts(t, ctx, c, queueName) == leaseCounts{UnLeased: 1, TotalLeased: 0}
+		}, 5*clock.Second, 50*clock.Millisecond)
 		lease = leaseItems(t, ctx, c, queueName, 1)
 		assert.Equal(t, int32(1), partitionLeaseCounts(t, ctx, c, queueName).TotalLeased)
 		require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
@@ -426,6 +428,401 @@ func testLeaseCounts(t *testing.T, setup NewStorageFunc, tearDown func()) {
 		assert.Equal(t, leaseCounts{UnLeased: 0, TotalLeased: 0}, partitionLeaseCounts(t, ctx, c, queueName))
 	})
 
+	t.Run("LeaseWriteTimeoutCounts", func(t *testing.T) {
+		// Exercise both a successful initial recount and lifecycle recovery when that recount fails.
+		for _, test := range []struct {
+			Name        string
+			FailRecount bool
+		}{
+			{Name: "RecountsAfterWriteTimeout"},
+			{Name: "RecoversAfterRecountFails", FailRecount: true},
+		} {
+			t.Run(test.Name, func(t *testing.T) {
+				var fault partitionFault
+				queueName := random.String("queue-", 10)
+				d := startLeaseCountsQueue(t, func() store.Config { return fault.Wrap(setup()) },
+					svc.Config{WriteTimeout: 300 * clock.Millisecond}, &pb.QueueInfo{QueueName: queueName, LeaseTimeout: "1m"})
+				c, ctx := d.MustClient(), d.Context()
+				defer func() {
+					d.Shutdown(t)
+					tearDown()
+				}()
+				produceItems(t, ctx, c, queueName, 3)
+
+				// All three leases are saved in storage, but the write times out before its
+				// result reaches the logical queue. The client also has a shorter request timeout.
+				fault.leaseOutcomeUnknown.Store(true)
+				fault.statsFailing.Store(test.FailRecount)
+				var lease pb.QueueLeaseResponse
+				err := c.QueueLease(ctx, &pb.QueueLeaseRequest{
+					ClientId: random.String("client-", 10), QueueName: queueName,
+					RequestTimeout: "100ms", BatchSize: 3,
+				}, &lease)
+				var e duh.Error
+				require.True(t, errors.As(err, &e))
+				assert.Equal(t, querator.MsgRequestTimeout, e.Message())
+				assert.Empty(t, lease.Items)
+
+				// Restore access to storage statistics and verify the leases were committed.
+				fault.statsFailing.Store(false)
+				assert.Equal(t, leaseCounts{TotalLeased: 3}, storagePartitionLeaseCounts(t, ctx, c, queueName, 0))
+				// The successful recount corrects the cached counts immediately. A failed
+				// recount requires the lifecycle to recover the partition asynchronously.
+				if test.FailRecount {
+					require.Eventually(t, func() bool {
+						return partitionLeaseCounts(t, ctx, c, queueName) == (leaseCounts{TotalLeased: 3})
+					}, 10*clock.Second, 50*clock.Millisecond)
+				} else {
+					assert.Equal(t, leaseCounts{TotalLeased: 3}, partitionLeaseCounts(t, ctx, c, queueName))
+				}
+			})
+		}
+	})
+
+	t.Run("ProduceWriteTimeoutCounts", func(t *testing.T) {
+		// Verify both immediate reconciliation and recovery after an unsuccessful recount.
+		for _, test := range []struct {
+			Name        string
+			FailRecount bool
+		}{
+			{Name: "RecountsAfterWriteTimeout"},
+			{Name: "RecoversAfterRecountFails", FailRecount: true},
+		} {
+			t.Run(test.Name, func(t *testing.T) {
+				var fault partitionFault
+				// Keep queue time fixed while checking the counts before the scheduled item is due.
+				now := clock.NewProvider()
+				now.Freeze(clock.Now())
+				defer now.UnFreeze()
+				queueName := random.String("queue-", 10)
+				conf := setup()
+				d := startLeaseCountsQueue(t, func() store.Config { return fault.Wrap(conf) },
+					svc.Config{Clock: now, WriteTimeout: 300 * clock.Millisecond}, &pb.QueueInfo{QueueName: queueName, LeaseTimeout: LeaseTimeout})
+				c, ctx := d.MustClient(), d.Context()
+				defer func() {
+					d.Shutdown(t)
+					tearDown()
+				}()
+				// Start with one unleased item and one leased item so recovery must preserve both.
+				produceItems(t, ctx, c, queueName, 2)
+				leaseItems(t, ctx, c, queueName, 1)
+
+				// Save one immediate and one scheduled item, then hide the successful write
+				// result behind a timeout. The caller should receive a retry error.
+				fault.produceOutcomeUnknown.Store(true)
+				fault.statsFailing.Store(test.FailRecount)
+				err := c.QueueProduce(ctx, &pb.QueueProduceRequest{
+					QueueName: queueName, RequestTimeout: "5s",
+					Items: []*pb.QueueProduceItem{
+						{Bytes: []byte("ready")},
+						{Bytes: []byte("later"), EnqueueAt: timestamppb.New(now.Now().UTC().Add(clock.Hour))},
+					},
+				})
+				var e duh.Error
+				require.True(t, errors.As(err, &e))
+				assert.Equal(t, duh.CodeRetryRequest, e.Code())
+
+				// Allow subsequent reads and writes to succeed. Storage now contains two
+				// unleased items, one leased item and one scheduled item.
+				fault.statsFailing.Store(false)
+				fault.produceOutcomeUnknown.Store(false)
+				assert.Equal(t, leaseCounts{UnLeased: 2, TotalLeased: 1}, storagePartitionLeaseCounts(t, ctx, c, queueName, 0))
+				// The backends list exposes all three cached counts, including scheduled items.
+				countsMatch := func() bool {
+					partition := findBackend(t, listBackends(t, d), conf.PartitionStorage[0].Name).Partitions[0]
+					return partition.GetUnleased() == 2 && partition.GetLeased() == 1 && partition.GetScheduled() == 1
+				}
+				if test.FailRecount {
+					// Advance the frozen clock to let the lifecycle recovery run.
+					now.Advance(clock.Second)
+					require.Eventually(t, countsMatch, 10*clock.Second, 50*clock.Millisecond)
+				} else {
+					require.True(t, countsMatch())
+				}
+				// Advancing beyond both deadlines makes the scheduled item available and
+				// expires the original lease, leaving all four items unleased.
+				now.Advance(2 * clock.Hour)
+				require.Eventually(t, func() bool {
+					return partitionLeaseCounts(t, ctx, c, queueName) == (leaseCounts{UnLeased: 4})
+				}, 10*clock.Second, 50*clock.Millisecond)
+			})
+		}
+	})
+
+	t.Run("ScheduledProduceCounts", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		queueName := random.String("queue-", 10)
+		d := startLeaseCountsQueue(t, setup, svc.Config{Clock: now}, &pb.QueueInfo{QueueName: queueName, LeaseTimeout: LeaseTimeout})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		// An enqueue time 50ms in the future falls within the immediate produce window.
+		// Only the item scheduled an hour ahead should enter the scheduled count.
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items: []*pb.QueueProduceItem{
+				{Bytes: []byte("ready")},
+				{Bytes: []byte("soon"), EnqueueAt: timestamppb.New(now.Now().UTC().Add(50 * clock.Millisecond))},
+				{Bytes: []byte("later"), EnqueueAt: timestamppb.New(now.Now().UTC().Add(clock.Hour))},
+			},
+		}))
+
+		assert.Equal(t, leaseCounts{UnLeased: 2}, partitionLeaseCounts(t, ctx, c, queueName))
+		assert.Equal(t, storagePartitionLeaseCounts(t, ctx, c, queueName, 0), partitionLeaseCounts(t, ctx, c, queueName))
+		var scheduled pb.StorageItemsListResponse
+		require.NoError(t, c.StorageScheduledList(ctx, queueName, 0, &scheduled, nil))
+		require.Len(t, scheduled.Items, 1)
+
+		// Let the lifecycle move the scheduled item into the unleased count exactly once.
+		now.Advance(2 * clock.Hour)
+		require.Eventually(t, func() bool {
+			return partitionLeaseCounts(t, ctx, c, queueName) == (leaseCounts{UnLeased: 3})
+		}, 10*clock.Second, 50*clock.Millisecond)
+		assert.Equal(t, storagePartitionLeaseCounts(t, ctx, c, queueName, 0), partitionLeaseCounts(t, ctx, c, queueName))
+
+		// All three items should now be leasable, and completing them should empty the queue.
+		lease := leaseItems(t, ctx, c, queueName, 3)
+		require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+			QueueName:      queueName,
+			Partition:      lease.Partition,
+			RequestTimeout: "5s",
+			Ids:            querator.CollectIDs(lease.Items),
+		}))
+		assert.Equal(t, leaseCounts{}, partitionLeaseCounts(t, ctx, c, queueName))
+	})
+
+	t.Run("ScheduledProduceDistribution", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		queueName := random.String("queue-", 10)
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: setup(), Clock: now})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName: queueName, LeaseTimeout: LeaseTimeout, ExpireTimeout: ExpireTimeout, RequestedPartitions: 2,
+		})
+		// The first batch puts three available items in partition 0. Scheduled writes
+		// balance independently using the scheduled item count in each partition.
+		produceItems(t, ctx, c, queueName, 3)
+		for range 2 {
+			require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+				QueueName:      queueName,
+				RequestTimeout: "5s",
+				Items:          []*pb.QueueProduceItem{{Bytes: []byte("later"), EnqueueAt: timestamppb.New(now.Now().UTC().Add(clock.Hour))}},
+			}))
+		}
+		// Each partition should have received one scheduled item despite the uneven ready backlog.
+		for partition := range 2 {
+			var scheduled pb.StorageItemsListResponse
+			require.NoError(t, c.StorageScheduledList(ctx, queueName, partition, &scheduled, nil))
+			assert.Len(t, scheduled.Items, 1)
+		}
+		// Lease placement should still favor partition 0, which holds all three available items.
+		lease := leaseItems(t, ctx, c, queueName, 3)
+		assert.Equal(t, int32(0), lease.Partition)
+	})
+
+	t.Run("ClearCounts", func(t *testing.T) {
+		queueName := random.String("queue-", 10)
+		d := startLeaseCountsQueue(t, setup, svc.Config{}, &pb.QueueInfo{QueueName: queueName, LeaseTimeout: LeaseTimeout})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		// Populate all three item states with two available, one leased and one scheduled item.
+		produceItems(t, ctx, c, queueName, 3)
+		leaseItems(t, ctx, c, queueName, 1)
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items:          []*pb.QueueProduceItem{{Bytes: []byte("later"), EnqueueAt: timestamppb.New(clock.Now().UTC().Add(clock.Hour))}},
+		}))
+		assert.Equal(t, leaseCounts{UnLeased: 2, TotalLeased: 1}, partitionLeaseCounts(t, ctx, c, queueName))
+
+		// Clearing scheduled items should preserve the available and leased counts.
+		require.NoError(t, c.QueueClear(ctx, &pb.QueueClearRequest{QueueName: queueName, Scheduled: true}))
+		assert.Equal(t, leaseCounts{UnLeased: 2, TotalLeased: 1}, partitionLeaseCounts(t, ctx, c, queueName))
+		var scheduled pb.StorageItemsListResponse
+		require.NoError(t, c.StorageScheduledList(ctx, queueName, 0, &scheduled, nil))
+		assert.Empty(t, scheduled.Items)
+
+		// A normal queue clear removes available items while preserving outstanding leases.
+		require.NoError(t, c.QueueClear(ctx, &pb.QueueClearRequest{QueueName: queueName, Queue: true}))
+		assert.Equal(t, leaseCounts{TotalLeased: 1}, partitionLeaseCounts(t, ctx, c, queueName))
+		assert.Equal(t, storagePartitionLeaseCounts(t, ctx, c, queueName, 0), partitionLeaseCounts(t, ctx, c, queueName))
+
+		// A destructive clear also removes the remaining leased item.
+		require.NoError(t, c.QueueClear(ctx, &pb.QueueClearRequest{QueueName: queueName, Queue: true, Scheduled: true, Destructive: true}))
+		assert.Equal(t, leaseCounts{}, partitionLeaseCounts(t, ctx, c, queueName))
+		assert.Equal(t, storagePartitionLeaseCounts(t, ctx, c, queueName, 0), partitionLeaseCounts(t, ctx, c, queueName))
+	})
+
+	t.Run("ImportCounts", func(t *testing.T) {
+		var fault partitionFault
+		queueName := random.String("queue-", 10)
+		d := startLeaseCountsQueue(t, func() store.Config { return fault.Wrap(setup()) }, svc.Config{}, &pb.QueueInfo{QueueName: queueName, LeaseTimeout: LeaseTimeout})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+
+		// Keep an existing scheduled item to check that imports preserve its state.
+		require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+			QueueName:      queueName,
+			RequestTimeout: "5s",
+			Items:          []*pb.QueueProduceItem{{Bytes: []byte("later"), EnqueueAt: timestamppb.New(clock.Now().UTC().Add(clock.Hour))}},
+		}))
+		expire := timestamppb.New(clock.Now().UTC().Add(clock.Hour))
+		sourceID := random.String("source-", 10)
+		// The duplicate source ID should be inserted once. The item without a source ID
+		// can be inserted on every import, and the leased item has a unique source ID.
+		items := []*pb.StorageItem{
+			{SourceId: sourceID, ExpireDeadline: expire, Payload: []byte("ready")},
+			{SourceId: sourceID, ExpireDeadline: expire, Payload: []byte("duplicate")},
+			{ExpireDeadline: expire, Payload: []byte("without source ID")},
+			{SourceId: random.String("source-", 10), IsLeased: true, ExpireDeadline: expire,
+				LeaseDeadline: timestamppb.New(clock.Now().UTC().Add(clock.Hour)), Payload: []byte("leased")},
+		}
+		// Track partition reads to verify successful imports update counts using write results.
+		fault.itemReadsBelow.Store(1)
+		for attempt := range 2 {
+			fault.itemReads.Store(0)
+			var resp pb.StorageItemsImportResponse
+			require.NoError(t, c.StorageItemsImport(ctx, &pb.StorageItemsImportRequest{QueueName: queueName, Items: items}, &resp))
+			assert.Zero(t, fault.itemReads.Load())
+			// The first import adds two available items and one leased item. Repeating
+			// the import adds only another copy of the item without a source ID.
+			assert.Equal(t, leaseCounts{UnLeased: int32(2 + attempt), TotalLeased: 1}, partitionLeaseCounts(t, ctx, c, queueName))
+			assert.Equal(t, storagePartitionLeaseCounts(t, ctx, c, queueName, 0), partitionLeaseCounts(t, ctx, c, queueName))
+		}
+		// The original scheduled item remains stored and all three imported ready items can be leased.
+		var scheduled pb.StorageItemsListResponse
+		require.NoError(t, c.StorageScheduledList(ctx, queueName, 0, &scheduled, nil))
+		assert.Len(t, scheduled.Items, 1)
+		leaseItems(t, ctx, c, queueName, 3)
+	})
+
+	t.Run("ExpiredItemsRemovedCounts", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		queueName := random.String("queue-", 10)
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: setup(), Clock: now})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "100ms",
+			ExpireTimeout:       "300ms",
+			RequestedPartitions: 1,
+		})
+		// These items are never leased. Their short expiry deadline causes the lifecycle to delete them.
+		produceItems(t, ctx, c, queueName, 2)
+		assert.Equal(t, leaseCounts{UnLeased: 2, TotalLeased: 0}, partitionLeaseCounts(t, ctx, c, queueName))
+
+		now.Advance(2 * clock.Second)
+		// Both the logical queue and storage must report zero items after expiry processing.
+		require.Eventually(t, func() bool {
+			return partitionLeaseCounts(t, ctx, c, queueName) == leaseCounts{UnLeased: 0, TotalLeased: 0} &&
+				storagePartitionLeaseCounts(t, ctx, c, queueName, 0) == leaseCounts{}
+		}, 10*clock.Second, 50*clock.Millisecond)
+	})
+
+	t.Run("MaxAttemptsCounts", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		queueName := random.String("queue-", 10)
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: setup(), Clock: now})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "300ms",
+			ExpireTimeout:       ExpireTimeout,
+			MaxAttempts:         1,
+			RequestedPartitions: 1,
+		})
+		produceItems(t, ctx, c, queueName, 1)
+		leaseItems(t, ctx, c, queueName, 1)
+		assert.Equal(t, leaseCounts{UnLeased: 0, TotalLeased: 1}, partitionLeaseCounts(t, ctx, c, queueName))
+
+		// The only permitted lease has expired, so the lifecycle deletes the item
+		// at max attempts. Both the cached counts and storage counts must reach zero.
+		now.Advance(2 * clock.Second)
+		require.Eventually(t, func() bool {
+			return partitionLeaseCounts(t, ctx, c, queueName) == leaseCounts{} &&
+				storagePartitionLeaseCounts(t, ctx, c, queueName, 0) == leaseCounts{}
+		}, 10*clock.Second, 50*clock.Millisecond)
+	})
+
+	t.Run("DeadLetterMoveCounts", func(t *testing.T) {
+		now := clock.NewProvider()
+		now.Freeze(clock.Now())
+		defer now.UnFreeze()
+
+		queueName := random.String("queue-", 10)
+		dlqName := random.String("dlq-", 10)
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: setup(), Clock: now})
+		c, ctx := d.MustClient(), d.Context()
+		defer func() {
+			d.Shutdown(t)
+			tearDown()
+		}()
+		createOnePartitionQueue(t, ctx, c, dlqName)
+		createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+			QueueName:           queueName,
+			LeaseTimeout:        "300ms",
+			ExpireTimeout:       ExpireTimeout,
+			MaxAttempts:         1,
+			DeadQueue:           dlqName,
+			RequestedPartitions: 1,
+		})
+		produceItems(t, ctx, c, queueName, 2)
+		lease := leaseItems(t, ctx, c, queueName, 2)
+		// Simulate an earlier dead-letter transfer that saved the destination item but
+		// left the source item in place. Its source ID allows the next transfer to deduplicate it.
+		require.NoError(t, c.StorageItemsImport(ctx, &pb.StorageItemsImportRequest{
+			QueueName: dlqName,
+			Items: []*pb.StorageItem{{
+				SourceId:       lease.Items[0].Id,
+				Payload:        []byte("already moved"),
+				ExpireDeadline: timestamppb.New(now.Now().UTC().Add(clock.Hour)),
+			}},
+		}, &pb.StorageItemsImportResponse{}))
+
+		// Both expired leases reach max attempts. The lifecycle should remove both source
+		// items and insert only the missing destination item, leaving two items in the dead queue.
+		now.Advance(2 * clock.Second)
+		require.Eventually(t, func() bool {
+			return partitionLeaseCounts(t, ctx, c, queueName) == leaseCounts{} &&
+				storagePartitionLeaseCounts(t, ctx, c, queueName, 0) == leaseCounts{} &&
+				storagePartitionLeaseCounts(t, ctx, c, dlqName, 0) == leaseCounts{UnLeased: 2} &&
+				partitionLeaseCounts(t, ctx, c, dlqName) == leaseCounts{UnLeased: 2}
+		}, 10*clock.Second, 50*clock.Millisecond)
+	})
+
 	t.Run("CompleteAndRetryAcrossPartitions", func(t *testing.T) {
 		const partitions = 2
 		queueName := random.String("queue-", 10)
@@ -602,6 +999,9 @@ func TestLeaseCountsAfterWriteFailure(t *testing.T) {
 			require.True(t, errors.As(err, &e))
 			assert.Equal(t, querator.MsgRequestTimeout, e.Message())
 			require.Equal(t, leaseCounts{UnLeased: 0, TotalLeased: 3}, storagePartitionLeaseCounts(t, ctx, c, queueName, 0))
+			// The write concern error hides the successful update, so the logical
+			// counts must be reconciled from storage.
+			assert.Equal(t, leaseCounts{UnLeased: 0, TotalLeased: 3}, partitionLeaseCounts(t, ctx, c, queueName))
 
 			// The leases nobody holds expire and the lifecycle gives the items back.
 			require.NoError(t, retry.On(ctx, RetryTenTimes, func(ctx context.Context, i int) error {

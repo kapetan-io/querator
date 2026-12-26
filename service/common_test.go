@@ -902,7 +902,11 @@ var (
 // them failed.
 type partitionFault struct {
 	failingProduce atomic.Bool
-	failingLease   atomic.Bool
+	// produceOutcomeUnknown saves the produce batch, then simulates a timeout before its result reaches the queue.
+	produceOutcomeUnknown atomic.Bool
+	failingLease          atomic.Bool
+	// leaseOutcomeUnknown saves the leases, then simulates a timeout before the queue receives the leased items.
+	leaseOutcomeUnknown atomic.Bool
 	// failingClear holds the number of the one partition whose Clear fails, plus one. Zero fails none.
 	failingClear atomic.Int32
 	// failingDeleteStorage holds the number of the one partition whose DeleteStorage fails, plus one. Zero fails none.
@@ -1009,14 +1013,37 @@ func (f faultyPartition) Produce(ctx context.Context, batch types.ProduceBatch, 
 	if f.fault.failingProduce.Load() {
 		return errProduceWriteFailed
 	}
-	return f.Partition.Produce(ctx, batch, now)
+	if err := f.Partition.Produce(ctx, batch, now); err != nil {
+		return err
+	}
+	if f.fault.produceOutcomeUnknown.Load() {
+		// Discard the write result so the logical queue cannot infer how many items were saved.
+		for _, req := range batch.Requests {
+			req.Stored = 0
+			req.DuplicateAdjustment = types.CountDelta{}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
 }
 
 func (f faultyPartition) Lease(ctx context.Context, batch types.LeaseBatch, opts store.LeaseOptions) error {
 	if f.fault.failingLease.Load() {
 		return errLeaseWriteFailed
 	}
-	return f.Partition.Lease(ctx, batch, opts)
+	if err := f.Partition.Lease(ctx, batch, opts); err != nil {
+		return err
+	}
+	if f.fault.leaseOutcomeUnknown.Load() {
+		// Storage still holds the leases, but the caller receives no items to count or complete.
+		for _, req := range batch.Requests {
+			req.Items = nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
 }
 
 func (f faultyPartition) DeleteStorage(ctx context.Context) error {
@@ -1069,6 +1096,11 @@ func (f faultyPartition) List(ctx context.Context, items *[]*types.Item, opts ty
 
 func (f faultyPartition) Stats(ctx context.Context, stats *types.PartitionStats, now clock.Time) error {
 	f.countItemRead()
+	writeOutcomeUnknown := f.fault.leaseOutcomeUnknown.Load() || f.fault.produceOutcomeUnknown.Load()
+	// Enforce context expiry even on backends that ignore it, so a recount must use a fresh context.
+	if writeOutcomeUnknown && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if f.fault.statsFailing.Load() {
 		return errStatsFailed
 	}

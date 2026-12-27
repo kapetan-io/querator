@@ -1795,6 +1795,62 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 			assert.Equal(t, "item-00000", list.Items[0].Reference)
 		})
 
+		t.Run("RepeatedCompleteAfterRestartPreservesNewLease", func(t *testing.T) {
+			conf := setup()
+			defer tearDown()
+			queueName := random.String("queue-", 10)
+			const restarts = 2
+			var oldestID string
+			var completedIDs []string
+
+			now := clock.NewProvider()
+			now.Freeze(clock.Now().UTC())
+			defer now.UnFreeze()
+
+			run := func(start int) {
+				d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: conf, Clock: now})
+				defer d.Shutdown(t)
+				c, ctx := d.MustClient(), d.Context()
+				complete := func(id string) error {
+					return c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+						QueueName: queueName, RequestTimeout: "3s", Ids: []string{id},
+					})
+				}
+
+				// Leave the same older lease as the largest stored ID at every restart.
+				if start == 0 {
+					createOnePartitionQueue(t, ctx, c, queueName)
+					produceOne(t, ctx, c, queueName, &pb.QueueProduceItem{Reference: "oldest"})
+					oldestID = leaseOne(t, ctx, c, queueName).Id
+				}
+
+				ref := fmt.Sprintf("item-%d", start)
+				produceOne(t, ctx, c, queueName, &pb.QueueProduceItem{Reference: ref})
+				fresh := leaseOne(t, ctx, c, queueName)
+				require.Equal(t, ref, fresh.Reference)
+
+				for _, id := range completedIDs {
+					assert.NotEqual(t, id, fresh.Id)
+					var failure duh.Error
+					require.ErrorAs(t, complete(id), &failure)
+					assert.Equal(t, 400, failure.Code())
+					assert.Contains(t, failure.Message(), "does not exist")
+				}
+				require.NoError(t, complete(fresh.Id))
+				completedIDs = append(completedIDs, fresh.Id)
+				if start == restarts {
+					require.NoError(t, complete(oldestID))
+				}
+			}
+			run(0)
+
+			// Both restarts must generate IDs newer than the stored lease despite the clock rollback.
+			now.Freeze(now.Now().Add(-clock.Second))
+			for start := 1; start <= restarts; start++ {
+				run(start)
+			}
+		})
+
 		t.Run("ProduceAfterRestartStaysBehindWaitingItems", func(t *testing.T) {
 			// checks that FIFO order survives daemon restarts
 			now := clock.NewProvider()

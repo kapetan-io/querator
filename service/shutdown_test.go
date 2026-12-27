@@ -728,8 +728,8 @@ type heldListStore struct {
 	hold func(context.Context) error
 }
 
-func (s heldListStore) Get(info types.PartitionInfo) store.Partition {
-	return heldListPartition{Partition: s.PartitionStore.Get(info), hold: s.hold}
+func (s heldListStore) Get(info types.PartitionInfo, now clock.Time) store.Partition {
+	return heldListPartition{Partition: s.PartitionStore.Get(info, now), hold: s.hold}
 }
 
 type heldListPartition struct {

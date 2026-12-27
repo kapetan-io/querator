@@ -839,7 +839,7 @@ func NewMemoryPartitionStore(conf Config, log *slog.Logger) *MemoryPartitionStor
 	}
 }
 
-func (m MemoryPartitionStore) Get(info types.PartitionInfo) Partition {
+func (m MemoryPartitionStore) Get(info types.PartitionInfo, now clock.Time) Partition {
 	defer m.mutex.Unlock()
 	m.mutex.Lock()
 	key := info.HashKey()
@@ -857,7 +857,7 @@ func (m MemoryPartitionStore) Get(info types.PartitionInfo) Partition {
 			log:        m.log.With("queue", info.Queue.Name, "partition", info.PartitionNum),
 			mem:        make([]types.Item, 0, 1_000),
 			bySourceID: make(map[string]struct{}),
-			uid:        ksuid.New(),
+			uid:        newItemID(now),
 			conf:       m.conf,
 			info:       info,
 		}

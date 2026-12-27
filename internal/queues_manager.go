@@ -235,7 +235,7 @@ func (qm *QueuesManager) openPartition(info types.PartitionInfo) store.Partition
 			"queue", info.Queue.Name, "partition", info.PartitionNum, "storage_name", info.StorageName)
 		return store.NewUnconfiguredPartition(info)
 	}
-	return b.PartitionStore.Get(info)
+	return b.PartitionStore.Get(info, qm.conf.LogicalConfig.Clock.Now())
 }
 
 func (qm *QueuesManager) List(ctx context.Context, items *[]types.QueueInfo, opts types.ListOptions) error {

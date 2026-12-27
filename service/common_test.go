@@ -996,8 +996,8 @@ type faultyPartitionStore struct {
 	fault *partitionFault
 }
 
-func (f faultyPartitionStore) Get(info types.PartitionInfo) store.Partition {
-	return faultyPartition{Partition: f.PartitionStore.Get(info), fault: f.fault}
+func (f faultyPartitionStore) Get(info types.PartitionInfo, now clock.Time) store.Partition {
+	return faultyPartition{Partition: f.PartitionStore.Get(info, now), fault: f.fault}
 }
 
 type faultyPartition struct {
@@ -1299,8 +1299,8 @@ type spyStore struct {
 	spy *lifecycleSpy
 }
 
-func (s spyStore) Get(info types.PartitionInfo) store.Partition {
-	return spyPartition{Partition: s.PartitionStore.Get(info), spy: s.spy}
+func (s spyStore) Get(info types.PartitionInfo, now clock.Time) store.Partition {
+	return spyPartition{Partition: s.PartitionStore.Get(info, now), spy: s.spy}
 }
 
 type spyPartition struct {

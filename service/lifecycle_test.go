@@ -1062,6 +1062,77 @@ func testLifecycle(t *testing.T, setup NewStorageFunc, tearDown func(), lifetime
 		assert.Greater(t, nextLifecycleRun(t, ctx, c, queueName), clock.Hour)
 	})
 
+	t.Run("RecoveryOnlyServesLiveLeaseRequests", func(t *testing.T) {
+		const shortTimeout = 10 * clock.Second
+
+		now := clock.NewProvider()
+		now.Freeze(clock.Now().UTC())
+		defer now.UnFreeze()
+		var spy lifecycleSpy
+		conf := spy.Wrap(setup())
+		defer tearDown()
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: conf, Clock: now})
+		defer d.Shutdown(t)
+		c, ctx := d.MustClient(), d.Context()
+		queueName := random.String("queue-", 10)
+		createOnePartitionQueue(t, ctx, c, queueName)
+		produceInOrder(t, ctx, c, queueName, 3)
+
+		spy.FailScans()
+		now.Advance(clock.Millisecond)
+		waitForLifecycleRun(t, ctx, c, queueName)
+		require.Equal(t, int32(1), partitionStats(t, ctx, c, queueName).Failures)
+		spy.StopFailingScans()
+		spy.HoldFirstPage()
+		defer spy.Release()
+
+		lease := func(ctx context.Context, timeout string, res *pb.QueueLeaseResponse) error {
+			return c.QueueLease(ctx, &pb.QueueLeaseRequest{
+				QueueName: queueName, ClientId: random.String("client-", 10),
+				BatchSize: 1, RequestTimeout: timeout,
+			}, res)
+		}
+		callCtx, stop := context.WithTimeout(ctx, 5*clock.Second)
+		defer stop()
+		cancelCtx, cancel := context.WithCancel(callCtx)
+		defer cancel()
+		var expiredErr, cancelledErr, liveErr error
+		var live pb.QueueLeaseResponse
+		duringCalls(stop, func() {
+			require.NoError(t, untilLeaseClientWaiting(t, c, queueName, 3))
+			cancel()
+			// Wait for the server to observe the cancellation before recovery.
+			require.Eventually(t, func() bool {
+				var stats pb.QueueStatsResponse
+				return c.QueueStats(ctx, &pb.QueueStatsRequest{QueueName: queueName}, &stats) == nil &&
+					stats.LogicalQueues[0].InFlight == 2
+			}, 3*clock.Second, 10*clock.Millisecond)
+
+			retryIn := nextLifecycleRun(t, ctx, c, queueName) + clock.Millisecond
+			now.Advance(retryIn)
+			spy.WaitForFirstPage(t, ctx)
+			// Reach the short request's deadline while recovery holds the queue loop.
+			now.Advance(shortTimeout - retryIn)
+			spy.Release()
+		}, func() {
+			expiredErr = lease(callCtx, shortTimeout.String(), &pb.QueueLeaseResponse{})
+		}, func() {
+			cancelledErr = lease(cancelCtx, "1m", &pb.QueueLeaseResponse{})
+		}, func() {
+			liveErr = lease(callCtx, "1m", &live)
+		})
+
+		require.ErrorContains(t, cancelledErr, "context canceled")
+		require.NoError(t, liveErr)
+		require.Len(t, live.Items, 1)
+		assert.Equal(t, "item-00000", live.Items[0].Reference)
+		assert.Equal(t, leaseCounts{UnLeased: 2, TotalLeased: 1}, storagePartitionLeaseCounts(t, ctx, c, queueName, 0))
+		var failure duh.Error
+		require.ErrorAs(t, expiredErr, &failure)
+		assert.Equal(t, duh.CodeRetryRequest, failure.Code())
+		assert.Equal(t, querator.MsgRequestTimeout, failure.Message())
+	})
+
 	t.Run("CompleteIsServedBetweenPages", func(t *testing.T) {
 		now := clock.NewProvider()
 		now.Freeze(clock.Now())

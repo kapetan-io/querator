@@ -576,7 +576,7 @@ func TestPartitionPlacement(t *testing.T) {
 			Queue:        types.QueueInfo{Name: queueName},
 			PartitionNum: int(p.Partition),
 			StorageName:  p.StorageName,
-		}).List(ctx, &items, types.ListOptions{Limit: 100}))
+		}, clock.Now()).List(ctx, &items, types.ListOptions{Limit: 100}))
 		assert.Len(t, items, 3)
 	}
 	assert.Equal(t, map[string]int{"memory-0": 2, "memory-1": 2}, partitionsPerBackend(t, ctx, c, queueName))

@@ -599,7 +599,7 @@ func testQueueStorage(t *testing.T, setUp NewStorageFunc, tearDown func()) {
 			PartitionNum: 0,
 			StorageName:  storage.PartitionStorage[0].Name,
 			Queue:        types.QueueInfo{Name: name, MaxAttempts: 1},
-		})
+		}, clock.Now())
 		defer func() { require.NoError(t, partition.Close(context.Background())) }()
 
 		concurrently(8, func(i int) {

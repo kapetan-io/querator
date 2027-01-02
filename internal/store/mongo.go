@@ -638,9 +638,9 @@ func (s *MongoPartitionStore) Config() MongoConfig {
 	return s.conf
 }
 
-func (s *MongoPartitionStore) Get(info types.PartitionInfo) Partition {
+func (s *MongoPartitionStore) Get(info types.PartitionInfo, now clock.Time) Partition {
 	return &MongoPartition{
-		uid:  ksuid.New(),
+		uid:  newItemID(now),
 		conf: s.conf,
 		info: info,
 	}
@@ -701,16 +701,9 @@ func (p *MongoPartition) seedUID(ctx context.Context, client *mongo.Client) erro
 	if err != nil {
 		return errors.Errorf("finding largest item id: %w", err)
 	}
-	id, err := ksuid.Parse(doc.ID)
-	if err != nil {
-		return errors.Errorf("parsing largest item id '%s': %w", doc.ID, err)
-	}
 	p.mu.Lock()
-	if ksuid.Compare(id, p.uid) > 0 {
-		p.uid = id
-	}
-	p.mu.Unlock()
-	return nil
+	defer p.mu.Unlock()
+	return seedItemID(&p.uid, doc.ID)
 }
 
 func (p *MongoPartition) resetCollectionGuard() {

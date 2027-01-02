@@ -633,9 +633,9 @@ func (p *PostgresPartitionStore) Config() PostgresConfig {
 	return p.conf
 }
 
-func (p *PostgresPartitionStore) Get(info types.PartitionInfo) Partition {
+func (p *PostgresPartitionStore) Get(info types.PartitionInfo, now clock.Time) Partition {
 	return &PostgresPartition{
-		uid:  ksuid.New(),
+		uid:  newItemID(now),
 		conf: p.conf,
 		info: info,
 	}
@@ -701,16 +701,9 @@ func (p *PostgresPartition) seedUID(ctx context.Context, pool *pgxpool.Pool) err
 	if maxID == "" {
 		return nil
 	}
-	id, err := ksuid.Parse(maxID)
-	if err != nil {
-		return errors.Errorf("parsing largest item id '%s': %w", maxID, err)
-	}
 	p.mu.Lock()
-	if ksuid.Compare(id, p.uid) > 0 {
-		p.uid = id
-	}
-	p.mu.Unlock()
-	return nil
+	defer p.mu.Unlock()
+	return seedItemID(&p.uid, maxID)
 }
 
 func (p *PostgresPartition) createTableAndIndexes(ctx context.Context, pool *pgxpool.Pool) error {

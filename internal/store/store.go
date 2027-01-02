@@ -153,5 +153,5 @@ type PartitionStorage struct {
 }
 
 type PartitionStore interface {
-	Get(types.PartitionInfo) Partition
+	Get(info types.PartitionInfo, now clock.Time) Partition
 }

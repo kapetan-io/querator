@@ -45,9 +45,9 @@ func NewBadgerPartitionStore(conf BadgerConfig) *BadgerPartitionStore {
 	return &BadgerPartitionStore{conf: conf}
 }
 
-func (b *BadgerPartitionStore) Get(info types.PartitionInfo) Partition {
+func (b *BadgerPartitionStore) Get(info types.PartitionInfo, now clock.Time) Partition {
 	return &BadgerPartition{
-		uid:  ksuid.New(),
+		uid:  newItemID(now),
 		conf: b.conf,
 		info: info,
 	}
@@ -945,14 +945,7 @@ func (b *BadgerPartition) seedUID(db *badger.DB) error {
 		if last == nil {
 			return nil
 		}
-		id, err := ksuid.Parse(string(last))
-		if err != nil {
-			return errors.Errorf("parsing largest item id '%s': %w", last, err)
-		}
-		if ksuid.Compare(id, b.uid) > 0 {
-			b.uid = id
-		}
-		return nil
+		return seedItemID(&b.uid, string(last))
 	})
 }
 

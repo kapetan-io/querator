@@ -301,5 +301,10 @@ func (l *Logical) refreshCounts(state *QueueState, partition *Partition) {
 		partition.Lifecycle.NextLifecycleRun = l.conf.Clock.Now().UTC()
 		l.log.Warn("cannot refresh partition counts", "partition", partition.Info.PartitionNum, "error", err)
 		state.LifecycleTimer.Reset(l.minNextLifecycleRun(state))
+		return
+	}
+
+	if l.scheduleRemovalCheck(partition, l.conf.Clock.Now().UTC()) {
+		state.LifecycleTimer.Reset(l.minNextLifecycleRun(state))
 	}
 }

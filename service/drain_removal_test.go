@@ -649,6 +649,107 @@ func testDrainRemoval(t *testing.T, setup NewStorageFunc, tearDown func(), lifet
 		}, 3*removalWait, 20*clock.Millisecond)
 		assertRetirable(t, findBackend(t, listBackends(t, d), main))
 	})
+
+	t.Run("ClearedDrainingPartitionIsRemoved", func(t *testing.T) {
+		conf := withExtraBackend(setup(), extraBackend, 0, nil)
+		defer tearDown()
+		d := newDaemon(t, 20*clock.Second, svc.Config{StorageConfig: conf})
+		defer d.Shutdown(t)
+		c, ctx := d.MustClient(), d.Context()
+		main := conf.PartitionStorage[0].Name
+
+		queuedName := random.String("queued-", 10)
+		createQueueWithPartitions(t, ctx, c, queuedName, 1)
+		produceOne(t, ctx, c, queuedName, &pb.QueueProduceItem{Reference: "queued", Bytes: []byte("x")})
+
+		leasedName := random.String("leased-", 10)
+		createQueueWithPartitions(t, ctx, c, leasedName, 1)
+		produceOne(t, ctx, c, leasedName, &pb.QueueProduceItem{Reference: "leased", Bytes: []byte("x")})
+		require.Len(t, leaseBatch(t, ctx, c, leasedName, 1).Items, 1)
+
+		scheduledName := random.String("scheduled-", 10)
+		createQueueWithPartitions(t, ctx, c, scheduledName, 1)
+		produceOne(t, ctx, c, scheduledName, &pb.QueueProduceItem{
+			EnqueueAt: timestamppb.New(clock.Now().UTC().Add(clock.Hour)),
+			Reference: "scheduled",
+			Bytes:     []byte("x"),
+		})
+
+		moveOnlyPartition(t, ctx, c, main)
+		clock.Sleep(requestSettle)
+		for _, name := range []string{queuedName, leasedName, scheduledName} {
+			require.Equal(t, []int32{0}, drainingOn(listedPartitions(t, ctx, c, name), main))
+		}
+
+		for _, request := range []*pb.QueueClearRequest{
+			{QueueName: queuedName, Queue: true},
+			{QueueName: leasedName, Queue: true, Destructive: true},
+			{QueueName: scheduledName, Scheduled: true},
+		} {
+			require.NoError(t, c.QueueClear(ctx, request))
+			require.Eventually(t, func() bool {
+				return len(partitionsOn(t, ctx, c, request.QueueName)[main]) == 0 &&
+					len(drainingOn(listedPartitions(t, ctx, c, request.QueueName), main)) == 0
+			}, removalWait, 20*clock.Millisecond)
+		}
+		assertRetirable(t, findBackend(t, listBackends(t, d), main))
+	})
+
+	t.Run("DeletedItemsDrainingPartitionIsRemoved", func(t *testing.T) {
+		conf := withExtraBackend(setup(), extraBackend, 0, nil)
+		defer tearDown()
+		d := newDaemon(t, 20*clock.Second, svc.Config{StorageConfig: conf})
+		defer d.Shutdown(t)
+		c, ctx := d.MustClient(), d.Context()
+		main := conf.PartitionStorage[0].Name
+
+		queueName := random.String("queue-", 10)
+		createQueueWithPartitions(t, ctx, c, queueName, 1)
+		produceOne(t, ctx, c, queueName, &pb.QueueProduceItem{Reference: "item", Bytes: []byte("x")})
+		moveOnlyPartition(t, ctx, c, main)
+		clock.Sleep(requestSettle)
+		require.Equal(t, []int32{0}, drainingOn(listedPartitions(t, ctx, c, queueName), main))
+
+		var items pb.StorageItemsListResponse
+		require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &items, nil))
+		require.Len(t, items.Items, 1)
+		require.NoError(t, c.StorageItemsDelete(ctx, &pb.StorageItemsDeleteRequest{
+			Ids:       []string{items.Items[0].Id},
+			QueueName: queueName,
+			Partition: 0,
+		}))
+		require.Eventually(t, func() bool {
+			return len(partitionsOn(t, ctx, c, queueName)[main]) == 0 &&
+				len(drainingOn(listedPartitions(t, ctx, c, queueName), main)) == 0
+		}, removalWait, 20*clock.Millisecond)
+		assertRetirable(t, findBackend(t, listBackends(t, d), main))
+	})
+
+	t.Run("ClearKeepsDrainingPartitionWithLeasedItem", func(t *testing.T) {
+		conf := withExtraBackend(setup(), extraBackend, 0, nil)
+		defer tearDown()
+		d := newDaemon(t, 20*clock.Second, svc.Config{StorageConfig: conf})
+		defer d.Shutdown(t)
+		c, ctx := d.MustClient(), d.Context()
+		main := conf.PartitionStorage[0].Name
+
+		queueName := random.String("queue-", 10)
+		createQueueWithPartitions(t, ctx, c, queueName, 1)
+		for range 2 {
+			produceOne(t, ctx, c, queueName, &pb.QueueProduceItem{Reference: "item", Bytes: []byte("x")})
+		}
+		leased := leaseBatch(t, ctx, c, queueName, 1)
+		require.Len(t, leased.Items, 1)
+		moveOnlyPartition(t, ctx, c, main)
+		require.Equal(t, []int32{0}, drainingOn(listedPartitions(t, ctx, c, queueName), main))
+
+		require.NoError(t, c.QueueClear(ctx, &pb.QueueClearRequest{QueueName: queueName, Queue: true}))
+		clock.Sleep(requestSettle)
+		assert.Equal(t, int32(1), itemsIn(t, ctx, c, queueName, 0))
+		assert.Equal(t, []int32{0}, drainingOn(listedPartitions(t, ctx, c, queueName), main))
+		assert.Equal(t, []int32{0}, partitionsOn(t, ctx, c, queueName)[main])
+		assert.NotEmpty(t, findBackend(t, listBackends(t, d), main).Partitions)
+	})
 }
 
 // itemsIn reads one partition's item count from queue.stats.

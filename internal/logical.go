@@ -717,7 +717,7 @@ func (l *Logical) handleRequest(state *QueueState, req *Request) {
 }
 
 func (l *Logical) handleRequestTimeouts(state *QueueState) {
-	next := l.nextTimeout(&state.Leases)
+	next := l.expireLeaseRequests(&state.Leases)
 	if produce := l.expireProduceRequests(&state.Producers); produce != 0 {
 		if next == 0 || produce < next {
 			next = produce
@@ -737,6 +737,7 @@ func (l *Logical) handleHotRequests(state *QueueState, req *Request) *Request {
 		l.expireProduceRequests(&state.Producers)
 	}
 
+	l.expireLeaseRequests(&state.Leases)
 	l.assignToPartitions(state)
 
 	l.applyToPartitions(state)
@@ -842,43 +843,35 @@ func (l *Logical) queueRequest(ctx context.Context, r *Request) error {
 	}
 }
 
-func (l *Logical) nextTimeout(r *types.LeaseBatch) clock.Duration {
-	var soon *types.LeaseRequest
+func (l *Logical) expireLeaseRequests(r *types.LeaseBatch) clock.Duration {
+	now := l.conf.Clock.Now().UTC()
+	var soon clock.Time
 
 	for i, req := range r.Requests {
 		if req == nil {
 			continue
 		}
 
-		reqExpired := l.conf.Clock.Now().UTC().After(req.RequestDeadline)
-		clientGone := req.Context.Err() != nil
-
-		if reqExpired || clientGone {
-			if reqExpired {
-				req.Err = ErrRequestTimeout
-			} else {
-				req.Err = req.Context.Err()
-			}
-			close(req.ReadyCh)
+		err := req.Context.Err()
+		if !now.Before(req.RequestDeadline) {
+			err = ErrRequestTimeout
+		}
+		if err != nil {
+			req.Err = err
 			r.MarkNil(i)
+			close(req.ReadyCh)
 			continue
 		}
 
-		if soon == nil {
-			soon = req
-			continue
-		}
-
-		if req.RequestDeadline.Before(soon.RequestDeadline) {
-			soon = req
+		if soon.IsZero() || req.RequestDeadline.Before(soon) {
+			soon = req.RequestDeadline
 		}
 	}
 
-	if soon == nil {
-		return clock.Duration(0)
+	if soon.IsZero() {
+		return 0
 	}
-
-	return soon.RequestDeadline.Sub(l.conf.Clock.Now().UTC())
+	return soon.Sub(now)
 }
 
 func (l *Logical) expireProduceRequests(r *types.ProduceBatch) clock.Duration {

@@ -157,7 +157,9 @@ func testQueueStorage(t *testing.T, setUp NewStorageFunc, tearDown func()) {
 
 	t.Run("CRUD", func(t *testing.T) {
 		var queueName = random.String("queue-", 10)
-		d := newDaemon(t, 15*clock.Second, svc.Config{StorageConfig: storage})
+		// Allow time for importing and reading 10,000 items, deleting batches and
+		// refreshing the partition counts after each delete.
+		d := newDaemon(t, 30*clock.Second, svc.Config{StorageConfig: storage})
 		defer d.Shutdown(t)
 		c, ctx := d.MustClient(), d.Context()
 

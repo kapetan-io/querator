@@ -146,6 +146,16 @@ func (r *LeaseBatch) Unassign(items []*Item) {
 	}
 }
 
+func (r *LeaseBatch) CountDelta() CountDelta {
+	var leased int
+	for _, req := range r.Requests {
+		if req != nil {
+			leased += len(req.Items)
+		}
+	}
+	return CountDelta{NumLeased: leased, UnLeased: -leased}
+}
+
 func (r *LeaseBatch) Iterator() LeaseBatchIterator {
 	return LeaseBatchIterator{b: r}
 }
@@ -198,12 +208,12 @@ func (b *CompleteBatch) Reset() {
 	b.Requests = b.Requests[:0]
 }
 
-func (b *CompleteBatch) Completed() int {
-	var n int
+func (b *CompleteBatch) CountDelta() CountDelta {
+	var completed int
 	for _, req := range b.Requests {
-		n += req.Completed
+		completed += req.Completed
 	}
-	return n
+	return CountDelta{NumLeased: -completed}
 }
 
 func (b *CompleteBatch) MarkRolledBack() {
@@ -238,34 +248,24 @@ func (b *RetryBatch) Reset() {
 	b.Requests = b.Requests[:0]
 }
 
-func (b *RetryBatch) Retried() int {
-	var n int
+func (b *RetryBatch) CountDelta() CountDelta {
+	var delta CountDelta
 	for _, req := range b.Requests {
-		n += req.Retried
-	}
-	return n
-}
-
-func (b *RetryBatch) UnLeased() int {
-	var n int
-	for _, req := range b.Requests {
-		n += req.UnLeased
-	}
-	return n
-}
-
-func (b *RetryBatch) Scheduled() int {
-	var n int
-	for _, req := range b.Requests {
-		var dead int
+		if req == nil {
+			continue
+		}
+		var deadItems int
 		for _, item := range req.Items {
 			if item.Dead {
-				dead++
+				deadItems++
 			}
 		}
-		n += max(0, req.Retried-req.UnLeased-dead)
+		scheduled := max(0, req.Retried-req.UnLeased-deadItems)
+		delta.UnLeased += req.UnLeased
+		delta.Scheduled += scheduled
+		delta.NumLeased -= req.Retried
 	}
-	return n
+	return delta
 }
 
 func (b *RetryBatch) MarkRolledBack() {

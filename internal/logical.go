@@ -534,8 +534,7 @@ func (l *Logical) loadPartition(p store.Partition, now clock.Time) *Partition {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), l.conf.ReadTimeout)
-	var stats types.PartitionStats
-	err := p.Stats(ctx, &stats, now)
+	err := partition.recount(ctx, now)
 	cancel()
 
 	if err != nil {
@@ -546,9 +545,6 @@ func (l *Logical) loadPartition(p store.Partition, now clock.Time) *Partition {
 		partition.Lifecycle.Failures = 1
 		return partition
 	}
-	partition.State.UnLeased = stats.Total - stats.NumLeased
-	partition.State.NumLeased = stats.NumLeased
-	partition.State.Scheduled = stats.Scheduled
 	return partition
 }
 

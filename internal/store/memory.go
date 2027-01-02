@@ -40,6 +40,7 @@ func (m *MemoryPartition) Produce(_ context.Context, batch types.ProduceBatch, n
 		for _, item := range r.Items {
 			if item.SourceID != nil {
 				if _, exists := m.bySourceID[string(item.SourceID)]; exists {
+					r.SkipDuplicate(item)
 					continue
 				}
 			}
@@ -47,10 +48,6 @@ func (m *MemoryPartition) Produce(_ context.Context, batch types.ProduceBatch, n
 			m.uid = m.uid.Next()
 			item.ID = []byte(m.uid.String())
 			item.CreatedAt = now
-
-			if item.EnqueueAt.Before(now.Add(time.Millisecond * 100)) {
-				item.EnqueueAt = time.Time{}
-			}
 
 			m.mem = append(m.mem, *item)
 
@@ -268,14 +265,15 @@ func (m *MemoryPartition) ListScheduled(_ context.Context, items *[]*types.Item,
 	return nil
 }
 
-func (m *MemoryPartition) Add(_ context.Context, items []*types.Item, now clock.Time) error {
+func (m *MemoryPartition) Add(_ context.Context, items []*types.Item, now clock.Time) (types.CountDelta, error) {
 	defer m.mu.Unlock()
 	m.mu.Lock()
 
 	if len(items) == 0 {
-		return reply.NewInvalidOption("items is invalid; cannot be empty")
+		return types.CountDelta{}, reply.NewInvalidOption("items is invalid; cannot be empty")
 	}
 
+	var delta types.CountDelta
 	for _, item := range items {
 		if item.SourceID != nil {
 			if _, exists := m.bySourceID[string(item.SourceID)]; exists {
@@ -288,12 +286,13 @@ func (m *MemoryPartition) Add(_ context.Context, items []*types.Item, now clock.
 		item.CreatedAt = now
 
 		m.mem = append(m.mem, *item)
+		delta = delta.Add(item.CountDelta(1))
 
 		if item.SourceID != nil {
 			m.bySourceID[string(item.SourceID)] = struct{}{}
 		}
 	}
-	return nil
+	return delta, nil
 }
 
 func (m *MemoryPartition) FindSourceIDs(_ context.Context, sourceIDs []types.ItemID, found *[]types.ItemID) error {
@@ -508,6 +507,7 @@ func (m *MemoryPartition) TakeAction(_ context.Context, batch types.LifeCycleBat
 				if !ok {
 					continue
 				}
+				m.mem[idx].CountDelta(-1).Apply(state)
 				if m.mem[idx].SourceID != nil {
 					delete(m.bySourceID, string(m.mem[idx].SourceID))
 				}
@@ -532,7 +532,7 @@ func (m *MemoryPartition) TakeAction(_ context.Context, batch types.LifeCycleBat
 				item.EnqueueAt = clock.Time{}
 				item.ID = []byte(m.uid.String())
 				m.mem = append(m.mem, item)
-				state.UnLeased++
+				types.ScheduledToUnleased().Apply(state)
 			default:
 				assert.Unreachable(fmt.Sprintf("undefined action kind '0x%X'", int(a.Action)))
 			}

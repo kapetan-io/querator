@@ -34,14 +34,14 @@ limitations under the License.
 //
 // # Partition state
 //
-// PartitionState is the logical queue's in-memory view of a partition.
+// PartitionState is the logical queue's in-memory view of a partition. Its counts change
+// only through CountDelta.Apply and SetFromStats.
 // MostRecentDeadline is the lease or expire deadline from the last produce or lease the
 // logical queue wrote to the partition; while the partition has leased items and that
 // deadline is still ahead but before the partition's next lifecycle run, the run is
 // moved up to it. In PartitionStats, Total comes from storage while UnLeased and
 // NumLeased come from that in-memory state, so the stats show both views and drift in the
-// in-memory accounting can be spotted. The two views differ between lifecycle runs, and
-// Total leaves out scheduled items, so a gap alone is not drift.
+// in-memory accounting can be spotted. Total leaves out scheduled items.
 //
 // PartitionCompleter lets a LifeCycleRequest carry the partition's storage without this
 // package importing the store package, which imports this one.

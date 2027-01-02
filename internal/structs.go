@@ -108,7 +108,6 @@ type Partition struct {
 	State             types.PartitionState
 	Lifecycle         PartitionLifecycleState
 	Info              types.PartitionInfo
-	estimatedLeases   int
 }
 
 func (p *Partition) Reset() {
@@ -132,31 +131,25 @@ func (p *Partition) inUnansweredMove(id []byte) bool {
 }
 
 func (p *Partition) Produce(req *types.ProduceRequest) {
-	p.State.UnLeased += len(req.Items)
+	for _, item := range req.Items {
+		item.CountDelta(1).Apply(&p.State)
+	}
 	p.ProduceRequests.Add(req)
 	req.Assigned = true
 }
 
 func (p *Partition) Lease(req *types.LeaseRequest) {
-	lease := min(p.State.UnLeased, req.NumRequested)
-	p.State.NumLeased += lease
-	p.State.UnLeased -= lease
-	p.estimatedLeases += lease
 	req.Partition = p.Info.PartitionNum
 	p.LeaseRequests.Add(req)
 }
 
-func (p *Partition) SettleLeases() {
-	var leased int
-	for _, req := range p.LeaseRequests.Requests {
-		if req != nil {
-			leased += len(req.Items)
-		}
+func (p *Partition) recount(ctx context.Context, now clock.Time) error {
+	var stats types.PartitionStats
+	if err := p.Store.Stats(ctx, &stats, now); err != nil {
+		return err
 	}
-	unsaved := p.estimatedLeases - leased
-	p.State.NumLeased -= unsaved
-	p.State.UnLeased = max(0, p.State.UnLeased+unsaved)
-	p.estimatedLeases = 0
+	p.State.SetFromStats(stats)
+	return nil
 }
 
 type Request struct {

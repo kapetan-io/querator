@@ -66,15 +66,21 @@ func (l *Logical) handleStorageRequests(state *QueueState, req *Request) {
 			assert.Unreachable(fmt.Sprintf("undefined list kind '%d'", sr.ListKind))
 		}
 	case MethodStorageItemsImport:
-		if err := partition.Add(req.Context, *sr.Items, l.conf.Clock.Now().UTC()); err != nil {
+		delta, err := partition.Add(req.Context, *sr.Items, l.conf.Clock.Now().UTC())
+		if err != nil {
 			req.Err = err
+			l.refreshCounts(state, state.GetPartition(sr.Partition))
+			break
+		}
+		if p := state.GetPartition(sr.Partition); p != nil {
+			delta.Apply(&p.State)
 		}
 	case MethodStorageItemsDelete:
 		if err := partition.Delete(req.Context, sr.IDs); err != nil {
 			req.Err = err
 			break
 		}
-		l.refreshCounts(req.Context, state, sr.Partition)
+		l.refreshCounts(state, state.GetPartition(sr.Partition))
 	default:
 		assert.Unreachable(fmt.Sprintf("undefined request method '%d'", req.Method))
 	}
@@ -132,9 +138,7 @@ func (l *Logical) handleClear(state *QueueState, req *Request) {
 		for _, p := range l.conf.StoragePartitions {
 			err := p.Clear(l.untilShutdown, *cr)
 			if err == nil {
-				if partition := state.GetPartition(p.Info().PartitionNum); partition != nil && cr.Scheduled {
-					partition.State.Scheduled = 0
-				}
+				l.refreshCounts(state, state.GetPartition(p.Info().PartitionNum))
 				continue
 			}
 			if l.untilShutdown.Err() != nil {
@@ -156,8 +160,7 @@ func (l *Logical) handleClear(state *QueueState, req *Request) {
 func (l *Logical) handleReload(state *QueueState, req *Request) {
 	for _, partition := range state.Partitions {
 		ctx, cancel := context.WithTimeout(req.Context, l.conf.ReadTimeout)
-		var stats types.PartitionStats
-		err := partition.Store.Stats(ctx, &stats, l.conf.Clock.Now().UTC())
+		err := partition.recount(ctx, l.conf.Clock.Now().UTC())
 		cancel()
 
 		if err != nil {
@@ -166,9 +169,6 @@ func (l *Logical) handleReload(state *QueueState, req *Request) {
 				"error", err)
 			partition.State.Failures = 1
 		} else {
-			partition.State.UnLeased = stats.Total - stats.NumLeased
-			partition.State.NumLeased = stats.NumLeased
-			partition.State.Scheduled = stats.Scheduled
 			partition.State.Failures = 0
 		}
 		partition.Lifecycle.RestartPasses(l.conf.Clock.Now().UTC())
@@ -288,19 +288,18 @@ func (l *Logical) handlePartitionCounts(state *QueueState, req *Request) {
 	close(req.ReadyCh)
 }
 
-func (l *Logical) refreshCounts(ctx context.Context, state *QueueState, number int) {
-	for _, p := range state.Partitions {
-		if p.Info.PartitionNum != number {
-			continue
-		}
-		var stats types.PartitionStats
-		if err := p.Store.Stats(ctx, &stats, l.conf.Clock.Now().UTC()); err != nil {
-			l.log.Warn("cannot refresh partition counts after delete", "partition", number, "error", err)
-			return
-		}
-		p.State.UnLeased = stats.Total - stats.NumLeased
-		p.State.NumLeased = stats.NumLeased
-		p.State.Scheduled = stats.Scheduled
+func (l *Logical) refreshCounts(state *QueueState, partition *Partition) {
+	if partition == nil {
 		return
+	}
+	ctx, cancel := context.WithTimeout(l.untilShutdown, l.conf.ReadTimeout)
+	defer cancel()
+
+	if err := partition.recount(ctx, l.conf.Clock.Now().UTC()); err != nil {
+		partition.State.Failures = max(1, partition.State.Failures)
+		partition.Lifecycle.Failures = max(1, partition.Lifecycle.Failures)
+		partition.Lifecycle.NextLifecycleRun = l.conf.Clock.Now().UTC()
+		l.log.Warn("cannot refresh partition counts", "partition", partition.Info.PartitionNum, "error", err)
+		state.LifecycleTimer.Reset(l.minNextLifecycleRun(state))
 	}
 }

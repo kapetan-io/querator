@@ -49,8 +49,8 @@ func (p *UnconfiguredPartition) ListScheduled(context.Context, *[]*types.Item, t
 	return p.err()
 }
 
-func (p *UnconfiguredPartition) Add(context.Context, []*types.Item, clock.Time) error {
-	return p.err()
+func (p *UnconfiguredPartition) Add(context.Context, []*types.Item, clock.Time) (types.CountDelta, error) {
+	return types.CountDelta{}, p.err()
 }
 
 func (p *UnconfiguredPartition) FindSourceIDs(context.Context, []types.ItemID, *[]types.ItemID) error {

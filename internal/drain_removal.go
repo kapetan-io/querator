@@ -46,9 +46,7 @@ func (l *Logical) removeIfEmpty(state *QueueState, p *Partition, now clock.Time)
 		return
 	}
 	if stats.Total != 0 || stats.Scheduled != 0 {
-		p.State.UnLeased = stats.Total - stats.NumLeased
-		p.State.NumLeased = stats.NumLeased
-		p.State.Scheduled = stats.Scheduled
+		p.State.SetFromStats(stats)
 		p.Lifecycle.RemovalFailures = 0
 		return
 	}

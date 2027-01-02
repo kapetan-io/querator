@@ -280,7 +280,10 @@ func testStorageBackends(t *testing.T, setup NewStorageFunc, tearDown func(), li
 			}},
 		}))
 
+		// Adding a scheduled item increases only the scheduled count. The existing
+		// two unleased items and one leased item are unaffected.
 		partition = findBackend(t, listBackends(t, d), conf.PartitionStorage[0].Name).Partitions[0]
+		assert.Equal(t, int32(2), partition.GetUnleased())
 		assert.Equal(t, int32(1), partition.GetLeased())
 		assert.Equal(t, int32(1), partition.GetScheduled())
 	})
@@ -346,9 +349,11 @@ func testStorageBackends(t *testing.T, setup NewStorageFunc, tearDown func(), li
 		assert.Equal(t, int32(1), findBackend(t, listBackends(t, d), name).Partitions[0].GetScheduled())
 
 		now.Advance(2 * clock.Minute)
-		// Only scheduled is checked; unleased counts the due item twice on some backends (QUE-6).
+		// The backend listing should show the item moving from scheduled to unleased
+		// exactly once when the lifecycle processes its enqueue time.
 		require.Eventually(t, func() bool {
-			return findBackend(t, listBackends(t, d), name).Partitions[0].GetScheduled() == 0
+			partition := findBackend(t, listBackends(t, d), name).Partitions[0]
+			return partition.GetScheduled() == 0 && partition.GetUnleased() == 1
 		}, 5*clock.Second, 50*clock.Millisecond)
 	})
 
